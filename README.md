@@ -148,7 +148,7 @@ npm install
 npm run dev          # 개발 서버
 npm run build        # 서버 저장 모드 빌드 (Docker 배포용)
 npm run build:pages  # 브라우저 저장 모드 빌드 (GitHub Pages, /soundboard/ 경로)
-npm run deploy       # gh-pages로 배포 (build:pages 결과물 기준)
+npm run deploy       # 웹용으로 새로 빌드한 뒤 gh-pages로 배포
 npm start            # 서버 단독 실행 (node server/index.js)
 ```
 

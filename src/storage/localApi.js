@@ -40,6 +40,7 @@ async function idbPut(id, blob) {
     tx.objectStore(IDB_STORE).put(blob, id);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('브라우저 저장 공간이 부족해 저장하지 못했습니다')); // 용량 초과는 abort로 온다
   });
 }
 async function idbGet(id) {
@@ -65,8 +66,14 @@ let meta = null;
 let idCounter = 0;
 const newId = (prefix) => `${prefix}_${Date.now().toString(36)}_${++idCounter}`;
 
+// 저장하지 못하면 오류를 던져 화면이 알리게 한다 (용량 초과·저장 차단 등)
 function persist() {
-  try { localStorage.setItem(META_KEY, JSON.stringify(meta)); } catch { /* 용량 초과 등은 무시 */ }
+  try { localStorage.setItem(META_KEY, JSON.stringify(meta)); }
+  catch { throw new Error('브라우저 저장 공간이 부족해 저장하지 못했습니다'); }
+}
+// 첫 실행 준비용: 저장이 안 돼도 앱은 열고, 이어지는 자동 저장이 실패를 알린다
+function persistQuietly() {
+  try { persist(); } catch (e) { console.warn(e.message); }
 }
 function loadMeta() {
   if (meta) return meta;
@@ -105,7 +112,7 @@ async function analyzeAndFill(sound, blob) {
   sound.gainDb = computeGainDb(sound);
 }
 
-async function addSound({ blob, categoryName, type, name, isExample = false }) {
+async function addSound({ blob, categoryName, type, name, isExample = false, quiet = false }) {
   const m = loadMeta();
   const cat = ensureCategoryByName(categoryName || '미분류');
   const sound = {
@@ -119,7 +126,13 @@ async function addSound({ blob, categoryName, type, name, isExample = false }) {
   await idbPut(sound.id, blob);
   await analyzeAndFill(sound, blob);
   m.sounds.push(sound);
-  persist();
+  if (quiet) { persistQuietly(); return sound; }
+  try { persist(); } catch (e) {
+    // 기록에 남지 못한 음원이 목록이나 저장소에 남지 않게 되돌린다
+    m.sounds.splice(m.sounds.indexOf(sound), 1);
+    await idbDelete(sound.id).catch(() => {});
+    throw e;
+  }
   return sound;
 }
 
@@ -187,7 +200,7 @@ async function seedFromManifest() {
     if (!blob) continue;
     // 재시도 안전장치: 같은 이름의 예시 사운드가 이미 있으면 다시 만들지 않는다
     const existing = m.sounds.find((s) => s.isExample && s.name === item.name);
-    const sound = existing || await addSound({ blob, categoryName: item.category, type: item.type, name: item.name, isExample: true });
+    const sound = existing || await addSound({ blob, categoryName: item.category, type: item.type, name: item.name, isExample: true, quiet: true });
     if (item.boardCode) boardByCode[item.boardCode] = { soundId: sound.id, label: item.boardLabel };
   }
   for (const mp of m.board.mappings) {
@@ -195,7 +208,7 @@ async function seedFromManifest() {
     if (seed) { mp.soundId = seed.soundId; if (seed.label) mp.soundLabel = seed.label; }
   }
   m.seeded = true;
-  persist();
+  persistQuietly();
 }
 
 // 예전 GitHub 버전(브라우저 저장) 사용자의 데이터를 새 구조로 가져오기
@@ -216,7 +229,7 @@ async function importLegacyIfAny() {
     const isLocal = code.startsWith('local_');
     const type = st?.type === 'bgm' || st?.type === 'sfx' ? st.type : (code.startsWith('Numpad') || isLocal ? 'bgm' : 'sfx');
     const categoryName = isLocal ? '큐 음원' : (type === 'bgm' ? '배경음악' : '효과음');
-    const sound = await addSound({ blob, categoryName, type, name: st?.soundLabel || code });
+    const sound = await addSound({ blob, categoryName, type, name: st?.soundLabel || code, quiet: true });
     idByCode[code] = sound.id;
   }
   for (const mp of m.board.mappings) {
@@ -235,7 +248,7 @@ async function importLegacyIfAny() {
     }
   } catch { /* ignore */ }
   m.seeded = true;
-  persist();
+  persistQuietly();
   return true;
 }
 

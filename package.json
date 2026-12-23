@@ -8,6 +8,7 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
+    "predeploy": "npm run build:pages",
     "deploy": "gh-pages -d dist",
     "start": "node server/index.js",
     "build:pages": "VITE_STORAGE_MODE=local VITE_BASE=/soundboard/ vite build"

@@ -1412,7 +1412,9 @@ const SoundBoard = () => {
         <div role="alert" className="flex-shrink-0 bg-rose-900 text-rose-50 text-sm font-semibold text-center px-3 py-2">
           {syncState === 'offline'
             ? '⚠️ 저장된 자판을 불러오지 못했습니다. 지금 바꾸는 내용은 저장되지 않으며, 5초마다 다시 연결합니다.'
-            : '⚠️ 변경 내용을 저장하지 못했습니다. 이 창을 닫지 마세요. 5초마다 다시 저장합니다.'}
+            : STORAGE_MODE === 'local'
+              ? '⚠️ 브라우저 저장 공간이 부족해 변경 내용을 저장하지 못했습니다. 이 창을 닫지 말고 내보내기로 백업해 주세요. 5초마다 다시 저장합니다.'
+              : '⚠️ 변경 내용을 저장하지 못했습니다. 이 창을 닫지 마세요. 5초마다 다시 저장합니다.'}
         </div>
       )}
 
