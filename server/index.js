@@ -14,6 +14,8 @@ const APP_DIR = path.join(__dirname, '..');
 const DATA_DIR = process.env.DATA_DIR || path.join(APP_DIR, 'data');
 const FILES_DIR = path.join(DATA_DIR, 'files');
 const DB_PATH = path.join(DATA_DIR, 'db.json');
+const DB_BACKUP_DIR = path.join(DATA_DIR, 'db-backups');
+const DB_BACKUP_KEEP = 60;
 const SEEDS_DIR = path.join(APP_DIR, 'public', 'seeds');
 const DIST_DIR = path.join(APP_DIR, 'dist');
 const PORT = process.env.PORT || 8900;
@@ -23,7 +25,7 @@ let seq = 1;
 const newId = (prefix) => `${prefix}_${Date.now().toString(36)}_${(seq++).toString(36)}`;
 
 function sanitizeFolder(name) {
-  const cleaned = String(name || '').trim().replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').slice(0, 60);
+  const cleaned = String(name || '').trim().replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').replace(/^\.+/, '_').slice(0, 60);
   return cleaned || '미분류';
 }
 function sanitizeBase(name) {
@@ -42,7 +44,21 @@ const DEFAULT_BOARD = [
 
 // ---------- DB ----------
 let db = null;
+// 저장 직전의 db.json을 시간당 한 번 보관한다 — 배치·큐를 실수로 지워도 되돌릴 수 있게
+function backupDB() {
+  try {
+    if (!fs.existsSync(DB_PATH)) return;
+    const stamp = new Date().toISOString().slice(0, 13).replace('T', '-');
+    const dest = path.join(DB_BACKUP_DIR, `db-${stamp}.json`);
+    if (fs.existsSync(dest)) return;
+    fs.mkdirSync(DB_BACKUP_DIR, { recursive: true });
+    fs.copyFileSync(DB_PATH, dest);
+    const old = fs.readdirSync(DB_BACKUP_DIR).filter(f => /^db-.*\.json$/.test(f)).sort().slice(0, -DB_BACKUP_KEEP);
+    for (const f of old) fs.unlinkSync(path.join(DB_BACKUP_DIR, f));
+  } catch (e) { console.warn('[backup] 설정 백업 실패', e?.message || e); }
+}
 function saveDB() {
+  backupDB();
   const tmp = DB_PATH + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(db, null, 1));
   fs.renameSync(tmp, DB_PATH);
@@ -124,6 +140,7 @@ app.use(express.json({ limit: '2mb' }));
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 200 * 1024 * 1024 },
+  defParamCharset: 'utf8', // 한글 파일 이름이 깨지지 않게
 });
 
 const publicSound = (s) => ({
@@ -192,6 +209,7 @@ app.get('/api/stats', (req, res) => {
 
 // ----- categories (폴더) -----
 app.post('/api/categories', (req, res) => {
+  if (!String(req.body?.name || '').trim()) return res.status(400).json({ error: '이름이 비었습니다' });
   const name = sanitizeFolder(req.body?.name);
   if (db.categories.some(c => c.name === name)) return res.status(409).json({ error: '같은 이름의 폴더가 이미 있습니다' });
   const cat = { id: newId('cat'), name, folder: uniqueFolder(name) };
@@ -205,13 +223,15 @@ app.patch('/api/categories/:id', (req, res) => {
   const cat = db.categories.find(c => c.id === req.params.id);
   if (!cat) return res.status(404).json({ error: '폴더 없음' });
   const name = sanitizeFolder(req.body?.name);
-  if (!name) return res.status(400).json({ error: '이름이 비었습니다' });
+  if (!String(req.body?.name || '').trim()) return res.status(400).json({ error: '이름이 비었습니다' });
   if (db.categories.some(c => c.name === name && c.id !== cat.id)) return res.status(409).json({ error: '같은 이름의 폴더가 이미 있습니다' });
+  // 폴더를 먼저 옮기고, 성공했을 때만 이름을 바꾼다 (실패 시 기록과 실제 폴더가 어긋나지 않게)
+  const folder = uniqueFolder(name, cat.id);
   const oldDir = categoryFolder(cat);
-  cat.name = name;
-  cat.folder = uniqueFolder(name, cat.id);
-  const newDir = categoryFolder(cat);
+  const newDir = path.join(FILES_DIR, folder);
   if (oldDir !== newDir && fs.existsSync(oldDir)) fs.renameSync(oldDir, newDir);
+  cat.name = name;
+  cat.folder = folder;
   fs.mkdirSync(newDir, { recursive: true });
   saveDB();
   res.json(cat);
@@ -345,7 +365,7 @@ app.put('/api/board', (req, res) => {
     loop: !!a.loop, volume: typeof a.volume === 'number' ? a.volume : 1.0,
     color: /^bg-[a-z]+-\d{3}$/.test(a.color || '') ? a.color : null,
   }));
-  if (Array.isArray(mappings)) db.board.mappings = cleanAssign(mappings);
+  if (Array.isArray(mappings) && mappings.length) db.board.mappings = cleanAssign(mappings);
   if (typeof sfxVolume === 'number') db.board.sfxVolume = sfxVolume;
   // 효과음 뱅크: 현재 뱅크 + 뱅크별 배치(A/B)를 함께 저장한다
   if (req.body?.sfxBank === 'A' || req.body?.sfxBank === 'B') db.board.sfxBank = req.body.sfxBank;
@@ -357,9 +377,18 @@ app.put('/api/board', (req, res) => {
 });
 
 app.put('/api/cues', (req, res) => {
-  if (Array.isArray(req.body?.cueList)) db.cueList = req.body.cueList;
+  if (Array.isArray(req.body?.cueList)) db.cueList = req.body.cueList.filter(c => c && (typeof c === 'object' || typeof c === 'string'));
   saveDB();
   res.json({ ok: true });
+});
+
+// 오류는 앱이 읽을 수 있는 JSON으로 돌려준다
+app.use('/api', (err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: '파일이 너무 큽니다 (최대 200MB)' });
+  const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+  if (status === 500) console.error('[api]', req.method, req.path, err);
+  res.status(status).json({ error: status === 500 ? '서버에서 처리하지 못했습니다' : '요청 형식이 올바르지 않습니다' });
 });
 
 // ----- static (built frontend) -----

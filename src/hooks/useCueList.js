@@ -64,7 +64,7 @@ export function normalizeCueList(list) {
   return list.map(normalizeCueItem).filter(Boolean);
 }
 
-export function useCueList({ mappingsRef, playSfx, handleBGMPlayback, fadeOutBGM, fadeOutSfx, getActiveBgmCodes, getPlayingSfxCodes, showToast, onRemoveLocalCodes, resolveCueSound }) {
+export function useCueList({ mappingsRef, playSfx, handleBGMPlayback, fadeOutBGM, fadeOutSfx, getActiveBgmCodes, getPlayingSfxCodes, showToast, onRemoveLocalCodes, resolveCueSound, onCueFired }) {
   const [cueList, setCueListRaw] = useState(() => {
     const saved = localStorage.getItem(CUE_KEY);
     if (saved) {
@@ -115,22 +115,43 @@ export function useCueList({ mappingsRef, playSfx, handleBGMPlayback, fadeOutBGM
 
   // 자동 진행(프리웨이트·오토 팔로우) 타이머: itemId -> timeoutId[]
   const timersRef = useRef(new Map());
-  const addItemTimer = useCallback((id, tid) => {
-    const arr = timersRef.current.get(id) || [];
-    arr.push(tid);
-    timersRef.current.set(id, arr);
+  const timersPausedRef = useRef(false);
+  const armTimer = useCallback((id, t) => {
+    t.due = Date.now() + t.left;
+    t.tid = setTimeout(() => {
+      const rest = (timersRef.current.get(id) || []).filter(x => x !== t);
+      if (rest.length) timersRef.current.set(id, rest); else timersRef.current.delete(id);
+      t.fn();
+    }, t.left);
   }, []);
+  const addItemTimer = useCallback((id, fn, ms) => {
+    const t = { fn, left: ms, due: 0, tid: null };
+    const arr = timersRef.current.get(id) || [];
+    arr.push(t);
+    timersRef.current.set(id, arr);
+    if (!timersPausedRef.current) armTimer(id, t);
+  }, [armTimer]);
   const clearItemTimers = useCallback((id) => {
     const arr = timersRef.current.get(id);
-    if (arr) arr.forEach(clearTimeout);
+    if (arr) arr.forEach(t => clearTimeout(t.tid));
     timersRef.current.delete(id);
   }, []);
   const cancelCueTimers = useCallback(() => {
-    timersRef.current.forEach(arr => arr.forEach(clearTimeout));
+    timersRef.current.forEach(arr => arr.forEach(t => clearTimeout(t.tid)));
     timersRef.current.clear();
+    timersPausedRef.current = false;
   }, []);
+  // 일시정지: 프리웨이트·자동 진행의 남은 시간을 보존한다
+  const setCueTimersPaused = useCallback((on) => {
+    if (timersPausedRef.current === on) return;
+    timersPausedRef.current = on;
+    timersRef.current.forEach((arr, id) => arr.forEach(t => {
+      if (on) { clearTimeout(t.tid); t.left = Math.max(0, t.due - Date.now()); }
+      else armTimer(id, t);
+    }));
+  }, [armTimer]);
 
-  const playCueAtIndexRef = useRef(() => {});
+  const runCueRef = useRef(() => {});
 
   // 큐 1건을 실제로 실행하고, 그 큐가 울리는 시간(초)을 돌려준다.
   // 루프 BGM처럼 끝을 알 수 없으면 Infinity, 음원이 없으면 0.
@@ -153,7 +174,8 @@ export function useCueList({ mappingsRef, playSfx, handleBGMPlayback, fadeOutBGM
       showToast('등록되지 않은 음원입니다. 다음 큐로 건너뜁니다.', 'error');
       return 0;
     }
-    if (soundObj.type === 'sfx') playSfx(soundObj);
+    // 큐는 항상 '재생'이다 — 같은 음원이 울리는 중이어도 끄지 않고 처음부터 다시 낸다
+    if (soundObj.type === 'sfx') playSfx(soundObj, 'play');
     else handleBGMPlayback(soundObj, 'play');
     const bufDur = soundObj.audioBuffer.duration;
     const segEnd = typeof soundObj.endSec === 'number' ? Math.min(soundObj.endSec, bufDur) : bufDur;
@@ -163,7 +185,8 @@ export function useCueList({ mappingsRef, playSfx, handleBGMPlayback, fadeOutBGM
 
   // 특정 인덱스의 큐를 실행한다. 프리웨이트가 있으면 그만큼 늦게 울리고,
   // 진행 방식(continueMode)에 따라 다음 큐를 자동으로 이어 붙인다.
-  const playCueAtIndex = useCallback((targetIndex) => {
+  // 다음 큐는 실행 시점의 번호가 아니라, 이어 붙이는 순간의 목록에서 이 큐 다음 줄이다.
+  const runCue = useCallback((targetIndex) => {
     const list = cueListRef.current;
     const item = list[targetIndex];
     if (!item || item.type === 'divider') return;
@@ -171,29 +194,43 @@ export function useCueList({ mappingsRef, playSfx, handleBGMPlayback, fadeOutBGM
     setCueIndex(targetIndex);
     clearItemTimers(item.id);
 
-    const fire = () => {
-      const durSec = executeCueItem(item);
-      if (item.continueMode !== 'follow' && item.continueMode !== 'continue') return;
-      let nextIdx = -1;
-      for (let i = targetIndex + 1; i < list.length; i++) {
-        if (list[i]?.type !== 'divider') { nextIdx = i; break; }
+    const currentOf = () => cueListRef.current.find(c => c.id === item.id);
+    const chainNext = () => {
+      const now = cueListRef.current;
+      const from = now.findIndex(c => c.id === item.id);
+      if (from < 0) return;
+      for (let i = from + 1; i < now.length; i++) {
+        if (now[i]?.type !== 'divider') { runCueRef.current(i); return; }
       }
-      if (nextIdx < 0) return;
-      if (item.continueMode === 'continue') {
+    };
+    const fire = () => {
+      const cur = currentOf() || item;
+      onCueFired?.(cur);
+      const durSec = executeCueItem(cur);
+      if (cur.continueMode === 'continue') {
         // 이 큐가 시작되자마자 다음 큐도 시작 (다음 큐의 프리웨이트는 그대로 적용)
-        playCueAtIndexRef.current(nextIdx);
-      } else if (Number.isFinite(durSec)) {
+        chainNext();
+      } else if (cur.continueMode === 'follow' && Number.isFinite(durSec)) {
         // follow: 이 큐가 끝나는 시점에 다음 큐 실행 (루프처럼 끝을 알 수 없으면 연결 안 함)
-        addItemTimer(item.id, setTimeout(() => playCueAtIndexRef.current(nextIdx), durSec * 1000));
+        addItemTimer(item.id, () => { if (currentOf()?.continueMode === 'follow') chainNext(); }, durSec * 1000);
       }
     };
 
     const pre = item.preWaitSec || 0;
-    if (pre > 0) addItemTimer(item.id, setTimeout(fire, pre * 1000));
+    if (pre > 0) addItemTimer(item.id, fire, pre * 1000);
     else fire();
-  }, [executeCueItem, addItemTimer, clearItemTimers]);
+  }, [executeCueItem, addItemTimer, clearItemTimers, onCueFired]);
 
-  useEffect(() => { playCueAtIndexRef.current = playCueAtIndex; }, [playCueAtIndex]);
+  useEffect(() => { runCueRef.current = runCue; }, [runCue]);
+
+  // 손으로 실행하면(GO·바로 실행) 아직 터지지 않은 자동 진행·시작 전 대기를 모두 버린다
+  const playCueAtIndex = useCallback((targetIndex) => {
+    const item = cueListRef.current[targetIndex];
+    if (!item || item.type === 'divider') return;
+    timersRef.current.forEach(arr => arr.forEach(t => clearTimeout(t.tid)));
+    timersRef.current.clear();
+    runCue(targetIndex);
+  }, [runCue]);
 
   const triggerNextCue = useCallback(() => {
     const list = cueListRef.current;
@@ -360,8 +397,13 @@ export function useCueList({ mappingsRef, playSfx, handleBGMPlayback, fadeOutBGM
     setCueListRaw(next);
     // GO 포인터가 스왑된 큐 중 하나를 가리키고 있으면 그 큐를 따라 함께 이동한다
     // (removeCue의 인덱스 보정과 같은 이유 — 포인터가 엉뚱한 큐를 가리키면 안 된다)
+    // 방금 실행한 큐와 자리를 바꾼 경우에는 대기 중이던 큐가 계속 대기하게 한다
     const ci = cueIndexRef.current;
-    const nextCi = ci === idx ? target : ci === target ? idx : ci;
+    let nextCi = ci;
+    if (ci === idx || ci === target) {
+      const waiting = current.slice(ci + 1).find(c => c.type !== 'divider');
+      nextCi = waiting ? next.findIndex(c => c.id === waiting.id) - 1 : (ci === idx ? target : idx);
+    }
     if (nextCi !== ci) {
       cueIndexRef.current = nextCi;
       setCueIndex(nextCi);
@@ -410,5 +452,6 @@ export function useCueList({ mappingsRef, playSfx, handleBGMPlayback, fadeOutBGM
     clearCueList,
     setCueList,
     setCueIndex,
+    setCueTimersPaused,
   };
 }

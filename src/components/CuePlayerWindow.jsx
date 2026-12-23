@@ -36,15 +36,16 @@ function CueSeekBar({ elapsed, duration, onSeek }) {
 }
 
 // 큐 진행 방식 + 프리웨이트(대기) 편집: 모든 실행 큐(사운드·페이드) 공통
-function CueFlowControls({ item, idx, updateCueItem }) {
+function CueFlowControls({ item, idx, updateCueItem, locked = false }) {
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-[10px] text-slate-400" onClick={(e) => e.stopPropagation()}>
       <label className="inline-flex items-center gap-1">
         진행
         <select
           value={item.continueMode || 'manual'}
+          disabled={locked}
           onChange={(e) => updateCueItem(idx, { continueMode: e.target.value })}
-          className="bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-slate-200 outline-none cursor-pointer"
+          className="bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-slate-200 outline-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           title="이 큐를 실행한 뒤 다음 큐를 어떻게 진행할지 정합니다"
         >
           <option value="manual">수동 (GO 대기)</option>
@@ -57,8 +58,9 @@ function CueFlowControls({ item, idx, updateCueItem }) {
         <input
           type="number" min="0" max="600" step="0.5"
           value={item.preWaitSec ?? 0}
+          disabled={locked}
           onChange={(e) => updateCueItem(idx, { preWaitSec: Math.max(0, parseFloat(e.target.value) || 0) })}
-          className="w-14 bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-slate-200 text-center outline-none"
+          className="w-14 bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-slate-200 text-center outline-none disabled:opacity-50"
           title="이 큐가 실행 지시를 받은 뒤 실제로 울리기까지의 지연 시간(초)"
         />
         초 후 재생
@@ -99,6 +101,7 @@ export default function CuePlayerWindow({
   removeCue,
   moveCue,
   clearCueList,
+  locked = false,
   onCloseWindow,
 }) {
   const [memoInput, setMemoInput] = useState('');
@@ -155,6 +158,7 @@ export default function CuePlayerWindow({
   };
 
   const handleDragOver = (e) => {
+    if (locked) return;
     e.preventDefault();
     if (e.dataTransfer?.types?.includes('Files')) {
       setIsDraggingFiles(true);
@@ -167,6 +171,7 @@ export default function CuePlayerWindow({
   };
 
   const handleDrop = async (e) => {
+    if (locked) return;
     e.preventDefault();
     setIsDraggingFiles(false);
     const files = Array.from(e.dataTransfer?.files || []).filter(
@@ -444,9 +449,9 @@ export default function CuePlayerWindow({
             <div className="flex flex-col gap-1">
               <button
                 onClick={resetCue}
-                disabled={cueIndex === -1}
+                disabled={locked || cueIndex === -1}
                 className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 text-[11px] font-semibold transition-colors"
-                title="첫 번째 큐로 대기 위치 초기화"
+                title={locked ? '공연 모드에서는 잠깁니다' : '첫 번째 큐로 대기 위치 초기화'}
               >
                 ⏮ 처음 대기
               </button>
@@ -485,6 +490,11 @@ export default function CuePlayerWindow({
       {/* ② 중단: 통합 식순 플레이리스트 (Cue Sheet) */}
       <section className="flex-grow flex flex-col min-h-0 bg-[#14171c] p-3">
         {/* 식순 추가 툴바 (자판 선택 + 로컬/드라이브 파일 불러오기) */}
+        {locked ? (
+          <div className="flex-shrink-0 bg-rose-950/40 border border-rose-500/40 rounded-xl px-3 py-2 mb-2.5 text-xs text-rose-200">
+            🎭 공연 모드: 큐 편집·삭제·바로 실행이 잠겨 있습니다.
+          </div>
+        ) : (
         <div className="flex-shrink-0 bg-[#1c2129] border border-slate-800 rounded-xl p-2.5 mb-2.5 flex flex-col gap-2">
           {/* 공통 메모 입력 + 자판 음원 선택 */}
           <form onSubmit={handleAddSoundCue} className="flex flex-wrap items-center gap-1.5">
@@ -601,6 +611,7 @@ export default function CuePlayerWindow({
             </div>
           </div>
         </div>
+        )}
 
         {/* 식순 테이블 목록 */}
         <div className="flex-grow overflow-y-auto custom-scrollbar pr-1 space-y-1.5">
@@ -625,10 +636,12 @@ export default function CuePlayerWindow({
                       <input
                         type="text"
                         value={item.title}
+                        disabled={locked}
                         onChange={(e) => updateCueItem(idx, { title: e.target.value })}
-                        className="bg-transparent text-amber-200 font-bold text-xs border-b border-transparent focus:border-amber-400 outline-none flex-grow"
+                        className="bg-transparent text-amber-200 font-bold text-xs border-b border-transparent focus:border-amber-400 outline-none flex-grow disabled:opacity-80"
                       />
                     </div>
+                    {!locked && (
                     <div className="flex items-center gap-1 flex-shrink-0">
                       <button
                         onClick={() => moveCue(idx, -1)}
@@ -654,6 +667,7 @@ export default function CuePlayerWindow({
                         ✕
                       </button>
                     </div>
+                    )}
                   </div>
                 );
               }
@@ -687,9 +701,10 @@ export default function CuePlayerWindow({
                       <span className="text-sky-300 font-bold text-xs flex-shrink-0">🌗 페이드 아웃</span>
                       <select
                         value={item.target || 'bgm'}
+                        disabled={locked}
                         onClick={(e) => e.stopPropagation()}
                         onChange={(e) => updateCueItem(idx, { target: e.target.value })}
-                        className="bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-[11px] text-slate-100 outline-none cursor-pointer"
+                        className="bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-[11px] text-slate-100 outline-none cursor-pointer disabled:opacity-50"
                         title="페이드할 대상"
                       >
                         <option value="bgm">재생 중인 BGM</option>
@@ -699,20 +714,23 @@ export default function CuePlayerWindow({
                         <input
                           type="number" min="0.5" max="60" step="0.5"
                           value={item.seconds ?? 3}
+                          disabled={locked}
                           onChange={(e) => updateCueItem(idx, { seconds: Math.min(60, Math.max(0.1, parseFloat(e.target.value) || 3)) })}
-                          className="w-14 bg-slate-800 border border-slate-700 rounded px-1 py-1 text-slate-100 text-center outline-none"
+                          className="w-14 bg-slate-800 border border-slate-700 rounded px-1 py-1 text-slate-100 text-center outline-none disabled:opacity-50"
                         />
                         초에 걸쳐
                       </label>
                       <input
                         type="text"
                         value={item.memo || ''}
+                        disabled={locked}
                         onClick={(e) => e.stopPropagation()}
                         onChange={(e) => updateCueItem(idx, { memo: e.target.value })}
                         placeholder="메모 (예: 암전과 함께)"
-                        className="bg-transparent text-[11px] text-amber-300/90 placeholder:text-slate-600 border-b border-transparent focus:border-amber-400/60 outline-none flex-grow min-w-[80px]"
+                        className="bg-transparent text-[11px] text-amber-300/90 placeholder:text-slate-600 border-b border-transparent focus:border-amber-400/60 outline-none flex-grow min-w-[80px] disabled:opacity-80"
                       />
                     </div>
+                    {!locked && (
                     <div className="flex items-center gap-1 flex-shrink-0" onClick={(e) => e.stopPropagation()}>
                       <button
                         onClick={() => playCueAtIndex(idx)}
@@ -745,8 +763,9 @@ export default function CuePlayerWindow({
                         ✕
                       </button>
                     </div>
+                    )}
                     <div className="w-full">
-                      <CueFlowControls item={item} idx={idx} updateCueItem={updateCueItem} />
+                      <CueFlowControls item={item} idx={idx} updateCueItem={updateCueItem} locked={locked} />
                     </div>
                   </div>
                 );
@@ -810,10 +829,11 @@ export default function CuePlayerWindow({
                           <input
                             type="text"
                             value={item.soundLabel || sound?.soundLabel || ''}
+                            disabled={locked}
                             onClick={(e) => e.stopPropagation()}
                             onChange={(e) => updateCueItem(idx, { soundLabel: e.target.value })}
                             placeholder="음원 이름"
-                            className="font-bold text-sm text-white bg-transparent border-b border-transparent focus:border-purple-400 outline-none min-w-[100px] max-w-[200px]"
+                            className="font-bold text-sm text-white bg-transparent border-b border-transparent focus:border-purple-400 outline-none min-w-[100px] max-w-[200px] disabled:opacity-90"
                           />
                         ) : (
                           <span className="font-bold text-sm text-white truncate">
@@ -828,13 +848,14 @@ export default function CuePlayerWindow({
                             </span>
                             <button
                               type="button"
+                              disabled={locked}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 const nextType = (item.audioType || 'bgm') === 'bgm' ? 'sfx' : 'bgm';
                                 updateCueItem(idx, { audioType: nextType });
                               }}
                               title="클릭하여 BGM / SFX 재생 방식 전환"
-                              className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-bold flex-shrink-0 ${
+                              className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-bold flex-shrink-0 disabled:opacity-50 disabled:cursor-not-allowed ${
                                 (item.audioType || 'bgm') === 'bgm'
                                   ? 'bg-blue-500/20 text-blue-300 border border-blue-500/40'
                                   : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
@@ -868,16 +889,18 @@ export default function CuePlayerWindow({
                       <input
                         type="text"
                         value={item.memo || ''}
+                        disabled={locked}
                         onClick={(e) => e.stopPropagation()}
                         onChange={(e) => updateCueItem(idx, { memo: e.target.value })}
                         placeholder="메모 입력 (클릭하여 식순 노트 작성)..."
-                        className="w-full bg-transparent text-[11px] text-amber-300/90 placeholder:text-slate-600 border-b border-transparent focus:border-amber-400/60 outline-none mt-0.5"
+                        className="w-full bg-transparent text-[11px] text-amber-300/90 placeholder:text-slate-600 border-b border-transparent focus:border-amber-400/60 outline-none mt-0.5 disabled:opacity-80"
                       />
-                      <CueFlowControls item={item} idx={idx} updateCueItem={updateCueItem} />
+                      <CueFlowControls item={item} idx={idx} updateCueItem={updateCueItem} locked={locked} />
                     </div>
                   </div>
 
                   {/* 우측 액션 버튼들 */}
+                  {!locked && (
                   <div
                     className="flex items-center gap-1 flex-shrink-0"
                     onClick={(e) => e.stopPropagation()}
@@ -913,6 +936,7 @@ export default function CuePlayerWindow({
                       ✕
                     </button>
                   </div>
+                  )}
                 </div>
               );
             })

@@ -267,7 +267,7 @@ const MixerPanel = (props) => {
               ? 'px-3 py-1.5 rounded-lg text-xs font-extrabold bg-amber-500 border-b-4 border-amber-700 text-white active:border-b-0 active:translate-y-0.5 transition-all'
               : headerBtn}
           >
-            🎙️ 멘트 중
+            🎙️ 덕킹 (멘트)
           </button>
           <OutputDeviceSelect value={outputDeviceId} onChange={onOutputDeviceChange} />
           {poppedOut ? (

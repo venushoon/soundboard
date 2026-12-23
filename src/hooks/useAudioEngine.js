@@ -14,6 +14,11 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
   // 마스터 체인: 버스(SFX/BGM) → 마스터 → 리미터(클리핑 방지) → 출력.
   // 채널별 애널라이저는 믹서 레벨 미터가 읽는다.
   const masterRef = useRef(null);
+  const pausedRef = useRef(false);
+  const busVolRef = useRef((() => {
+    try { return { master: 1, sfx: 1, bgm: 1, ...JSON.parse(localStorage.getItem('soundboard_bus_volumes') || '{}') }; }
+    catch { return { master: 1, sfx: 1, bgm: 1 }; }
+  })());
   const channelRef = useRef(new Map()); // code -> { an, scratch }
   const ensureMaster = (ctx) => {
     if (masterRef.current) return masterRef.current;
@@ -24,14 +29,16 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
     limiter.ratio.value = 20;
     limiter.attack.value = 0.002;
     limiter.release.value = 0.25;
+    inGain.gain.value = busVolRef.current.master;
     inGain.connect(limiter);
     limiter.connect(ctx.destination);
-    const sfxBus = ctx.createGain(); sfxBus.connect(inGain);
+    const meter = (node) => { const an = ctx.createAnalyser(); an.fftSize = 512; node.connect(an); return { an, scratch: new Float32Array(an.fftSize) }; };
+    const sfxBus = ctx.createGain(); sfxBus.gain.value = busVolRef.current.sfx; sfxBus.connect(inGain);
     // 덕킹(멘트 중 BGM 줄이기) 전용 게인: BGM 버스만 이 노드를 거쳐 마스터로 간다.
     const duck = ctx.createGain();
     duck.gain.value = duckRef.current ? DUCK_LEVEL : 1;
-    const bgmBus = ctx.createGain(); bgmBus.connect(duck); duck.connect(inGain);
-    masterRef.current = { inGain, limiter, sfxBus, bgmBus, duck };
+    const bgmBus = ctx.createGain(); bgmBus.gain.value = busVolRef.current.bgm; bgmBus.connect(duck); duck.connect(inGain);
+    masterRef.current = { inGain, limiter, sfxBus, bgmBus, duck, meters: { master: meter(limiter), sfx: meter(sfxBus), bgm: meter(duck) } };
     return masterRef.current;
   };
 
@@ -66,6 +73,31 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
     return Math.min(1, Math.sqrt(sum / entry.scratch.length) * 2.4);
   }, []);
 
+  // 버스(전체·효과음·배경음) 볼륨과 레벨 미터
+  const getBusVolumes = useCallback(() => ({ ...busVolRef.current }), []);
+  const setBusVolume = useCallback((bus, v) => {
+    busVolRef.current = { ...busVolRef.current, [bus]: v };
+    try { localStorage.setItem('soundboard_bus_volumes', JSON.stringify(busVolRef.current)); } catch { /* ignore */ }
+    const m = masterRef.current;
+    const ctx = audioCtxRef.current;
+    if (!m || !ctx) return;
+    const node = bus === 'master' ? m.inGain : bus === 'sfx' ? m.sfxBus : m.bgmBus;
+    node.gain.setTargetAtTime(v, ctx.currentTime, 0.03);
+  }, []);
+  const getBusLevel = useCallback((bus) => {
+    const e = masterRef.current?.meters?.[bus];
+    if (!e || pausedRef.current) return 0;
+    e.an.getFloatTimeDomainData(e.scratch);
+    let sum = 0;
+    for (let i = 0; i < e.scratch.length; i++) sum += e.scratch[i] * e.scratch[i];
+    return Math.min(1, Math.sqrt(sum / e.scratch.length) * 2.4);
+  }, []);
+  const setPaused = useCallback((on) => {
+    pausedRef.current = on;
+    const ctx = audioCtxRef.current;
+    if (ctx) (on ? ctx.suspend() : ctx.resume()).catch(() => {});
+  }, []);
+
   // 사운드별 재생 구간 (startSec~endSec, 초). endSec가 없으면 버퍼 끝까지.
   const segmentOf = (soundObj, buffer) => {
     const total = buffer?.duration ?? 0;
@@ -88,7 +120,7 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
         }
       } catch { /* ignore */ }
     }
-    if (audioCtxRef.current.state !== 'running') audioCtxRef.current.resume();
+    if (!pausedRef.current && audioCtxRef.current.state !== 'running') audioCtxRef.current.resume();
     return audioCtxRef.current;
   }, []);
 
@@ -166,7 +198,14 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
     nodeData.gainNode.gain.setValueAtTime(nodeData.gainNode.gain.value, currTime);
     nodeData.gainNode.gain.linearRampToValueAtTime(0.001, currTime + fadeDuration);
 
-    nodeData.timeoutId = setTimeout(() => stopBGM(code), fadeDuration * 1000);
+    // 일시정지 중에는 오디오 시계가 멈추므로, 시계 기준으로 페이드가 끝났을 때만 정지한다
+    const endAt = currTime + fadeDuration;
+    const finish = () => {
+      const left = endAt - ctx.currentTime;
+      if (left > 0.05) nodeData.timeoutId = setTimeout(finish, left * 1000);
+      else stopBGM(code);
+    };
+    nodeData.timeoutId = setTimeout(finish, fadeDuration * 1000);
     syncBGMStateToUI();
   }, [stopBGM, syncBGMStateToUI, mappingsRef]);
 
@@ -186,8 +225,15 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
     // 현재 자판에서 같은 코드를 찾되, 같은 음원일 때만 교체한다 — 큐가 해석해 온
     // 다른 뱅크의 음원을 현재 뱅크 키의 음원으로 바꿔치기하면 안 된다.
     const mappedObj = mappingsRef.current.find(s => s.code === baseSoundObj.code);
-    const currentSoundObj = (mappedObj && mappedObj.audioBuffer && (!baseSoundObj.soundId || mappedObj.soundId === baseSoundObj.soundId)) ? mappedObj : baseSoundObj;
-    const nodeData = activeNodesRef.current.get(currentSoundObj.code);
+    // '실행(play)'은 넘겨받은 설정(큐의 반복·음량)을 그대로 쓴다.
+    const currentSoundObj = (action !== 'play' && mappedObj && mappedObj.audioBuffer && (!baseSoundObj.soundId || mappedObj.soundId === baseSoundObj.soundId)) ? mappedObj : baseSoundObj;
+    let nodeData = activeNodesRef.current.get(currentSoundObj.code);
+
+    // 페이드 중이거나, 재생 중인 곡을 다시 '실행'하면 기존 소리를 끊고 처음부터 새로 재생한다
+    if (nodeData && ((nodeData.state === 'fading' && action !== 'pause') || (nodeData.state === 'playing' && action === 'play'))) {
+      stopBGM(currentSoundObj.code);
+      nodeData = null;
+    }
 
     if (nodeData) {
       if (nodeData.state === 'fading') return;
@@ -205,14 +251,15 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
       if (nodeData.state === 'paused' && (action === 'toggle' || action === 'play')) {
         const newSource = ctx.createBufferSource();
         newSource.buffer = nodeData.buffer;
-        newSource.loop = currentSoundObj.loop;
+        // 재개할 때는 그 재생이 시작될 때의 반복·음량(재생 중 조절분 포함)을 이어 간다
+        newSource.loop = nodeData.loop;
         newSource.connect(nodeData.gainNode);
         nodeData.gainNode.gain.cancelScheduledValues(ctx.currentTime);
-        nodeData.gainNode.gain.value = currentSoundObj.volume * soundGainOf(currentSoundObj);
+        nodeData.gainNode.gain.value = nodeData.volume * nodeData.soundGain;
 
         const segStart = nodeData.segStart ?? 0;
         const segDur = (nodeData.segEnd ?? nodeData.buffer.duration) - segStart;
-        const rel = currentSoundObj.loop
+        const rel = nodeData.loop
           ? nodeData.startOffset % segDur
           : Math.min(nodeData.startOffset, Math.max(0, segDur - 0.01));
         newSource.loopStart = segStart;
@@ -260,6 +307,7 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
         source, gainNode, buffer: currentSoundObj.audioBuffer,
         startTime: ctx.currentTime, startOffset: 0, state: 'playing', timeoutId: null,
         segStart: seg.start, segEnd: seg.end, fadeOutSec: currentSoundObj.fadeOutSec || 0,
+        loop: !!currentSoundObj.loop, volume: currentSoundObj.volume, soundGain: soundGainOf(currentSoundObj),
       });
       syncBGMStateToUI();
     }
@@ -284,16 +332,15 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
     nodeData.startOffset = clampedTime;
 
     if (wasPlaying) {
-      const sound = mappingsRef.current.find(s => s.code === code);
       const newSource = ctx.createBufferSource();
       newSource.buffer = nodeData.buffer;
-      newSource.loop = sound?.loop ?? false;
+      newSource.loop = nodeData.loop;
       newSource.loopStart = segStart;
       newSource.loopEnd = segStart + segDur;
       newSource.connect(nodeData.gainNode);
       // 이전 페이드 램프(인/아웃)가 남아 있으면 새 재생 게인과 간섭하므로 정리하고 정격으로 맞춘다
       nodeData.gainNode.gain.cancelScheduledValues(ctx.currentTime);
-      if (sound) nodeData.gainNode.gain.value = sound.volume * soundGainOf(sound);
+      nodeData.gainNode.gain.value = nodeData.volume * nodeData.soundGain;
       newSource.onended = () => stopBGM(code);
       if (newSource.loop) newSource.start(0, segStart + clampedTime);
       else newSource.start(0, segStart + clampedTime, Math.max(0.01, segDur - clampedTime));
@@ -308,7 +355,7 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
     }
 
     syncBGMStateToUI();
-  }, [stopBGM, syncBGMStateToUI, mappingsRef]);
+  }, [stopBGM, syncBGMStateToUI]);
 
   // SFX 보이스 정지: 사운드에 fadeOutSec가 있으면 그 시간에 걸쳐 페이드 후 정지.
   // seconds를 직접 주면(페이드 큐 등) 그 시간을 우선한다.
@@ -327,12 +374,16 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
         node.gainNode.gain.setValueAtTime(node.gainNode.gain.value, now);
         node.gainNode.gain.linearRampToValueAtTime(0.0001, now + fadeOut);
       } catch (e) {}
-      node.stopTimer = setTimeout(() => {
+      const endAt = now + fadeOut;
+      const finish = () => {
+        const left = endAt - ctx.currentTime;
+        if (left > 0.05) { node.stopTimer = setTimeout(finish, left * 1000); return; }
         node.source.onended = null;
         try { node.source.stop(); } catch (e) {}
         if (sfxNodesRef.current.get(code) === node) sfxNodesRef.current.delete(code);
         syncSfxStateToUI();
-      }, fadeOut * 1000 + 40);
+      };
+      node.stopTimer = setTimeout(finish, fadeOut * 1000 + 40);
       return;
     }
     node.source.onended = null;
@@ -341,15 +392,16 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
     syncSfxStateToUI();
   }, [mappingsRef, syncSfxStateToUI]);
 
-  // 🔁 SFX 토글: 재생 중이 아니면 재생, 이미 재생 중이면 정지(페이드 설정 반영)
-  const toggleSfx = useCallback((soundObj) => {
+  // 🔁 SFX 토글(자판): 재생 중이 아니면 재생, 이미 재생 중이면 정지(페이드 설정 반영)
+  // action='play'(큐): 재생 중이어도 처음부터 다시 재생하고, 큐의 반복 설정을 따른다
+  const toggleSfx = useCallback((soundObj, action = 'toggle') => {
     const existing = sfxNodesRef.current.get(soundObj.code);
-    if (existing && !existing.stopping) {
+    if (existing && !existing.stopping && action !== 'play') {
       stopVoice(soundObj.code);
       return;
     }
-    if (existing && existing.stopping) {
-      // 페이드아웃 도중 재트리거: 기존 보이스를 즉시 끊고 새로 시작한다
+    if (existing) {
+      // 페이드아웃 도중 재트리거·큐 재실행: 기존 보이스를 즉시 끊고 새로 시작한다
       if (existing.stopTimer) clearTimeout(existing.stopTimer);
       existing.source.onended = null;
       try { existing.source.stop(); } catch (e) {}
@@ -363,6 +415,10 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
     source.buffer = soundObj.audioBuffer;
     const seg = segmentOf(soundObj, soundObj.audioBuffer);
     const base = sfxVolumeRef.current * soundObj.volume * soundGainOf(soundObj);
+    const loop = action === 'play' && !!soundObj.loop;
+    source.loop = loop;
+    source.loopStart = seg.start;
+    source.loopEnd = seg.end;
     const now = ctx.currentTime;
     const fadeIn = soundObj.fadeInSec || 0;
     const fadeOut = soundObj.fadeOutSec || 0;
@@ -373,7 +429,7 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
       gainNode.gain.value = base;
     }
     // 구간 끝에 맞춘 페이드아웃 예약 (끝에서 fadeOut초 전부터 0으로)
-    if (fadeOut > 0.05 && seg.dur > fadeOut + 0.1) {
+    if (!loop && fadeOut > 0.05 && seg.dur > fadeOut + 0.1) {
       const foStart = seg.dur - fadeOut;
       if (foStart >= fadeIn) gainNode.gain.setValueAtTime(base, now + foStart);
       gainNode.gain.linearRampToValueAtTime(0.0001, now + seg.dur);
@@ -386,8 +442,9 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
         syncSfxStateToUI();
       }
     };
-    sfxNodesRef.current.set(soundObj.code, { source, gainNode, stopping: false, stopTimer: null });
-    source.start(0, seg.start, seg.dur);
+    sfxNodesRef.current.set(soundObj.code, { source, gainNode, stopping: false, stopTimer: null, startedAt: now, dur: seg.dur, loop });
+    if (loop) source.start(0, seg.start);
+    else source.start(0, seg.start, seg.dur);
     syncSfxStateToUI();
   }, [initAudioContext, sfxVolumeRef, syncSfxStateToUI, stopVoice]);
 
@@ -415,16 +472,20 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
 
   const getPlaybackInfo = useCallback((code) => {
     const nodeData = activeNodesRef.current.get(code);
-    if (!nodeData || !nodeData.buffer) return null;
+    if (!nodeData || !nodeData.buffer) {
+      const sfx = sfxNodesRef.current.get(code);
+      if (!sfx || !audioCtxRef.current) return null;
+      const t = Math.max(audioCtxRef.current.currentTime - sfx.startedAt, 0);
+      return { elapsed: sfx.loop ? t % sfx.dur : Math.min(t, sfx.dur), duration: sfx.dur };
+    }
     const segDur = (nodeData.segEnd ?? nodeData.buffer.duration) - (nodeData.segStart ?? 0);
     const ctx = audioCtxRef.current;
-    let elapsed = nodeData.state === 'playing' && ctx
+    let elapsed = (nodeData.state === 'playing' || nodeData.state === 'fading') && ctx
       ? nodeData.startOffset + (ctx.currentTime - nodeData.startTime)
       : nodeData.startOffset;
-    const sound = mappingsRef.current.find(s => s.code === code);
-    elapsed = sound?.loop ? elapsed % segDur : Math.min(Math.max(elapsed, 0), segDur);
+    elapsed = nodeData.loop ? elapsed % segDur : Math.min(Math.max(elapsed, 0), segDur);
     return { elapsed, duration: segDur };
-  }, [mappingsRef]);
+  }, []);
 
   const handlePanicStop = useCallback(() => {
     activeNodesRef.current.forEach((nodeData) => {
@@ -462,10 +523,12 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
     const sg = soundGainOf(soundObj);
     const nodeData = activeNodesRef.current.get(code);
     if (nodeData) {
+      if (setting === 'volume') nodeData.volume = value;
+      if (setting === 'loop') nodeData.loop = !!value;
       if (setting === 'volume' && nodeData.gainNode && nodeData.state !== 'fading') {
         // 예약된 페이드 램프가 있으면 취소하고 사용자 값을 즉시 적용한다 (간섭 방지)
         if (audioCtxRef.current) nodeData.gainNode.gain.cancelScheduledValues(audioCtxRef.current.currentTime);
-        nodeData.gainNode.gain.value = value * sg;
+        nodeData.gainNode.gain.value = value * nodeData.soundGain;
       }
       if (setting === 'loop' && nodeData.source) {
         nodeData.source.loop = value;
@@ -499,5 +562,9 @@ export function useAudioEngine({ mappingsRef, sfxVolumeRef }) {
     handlePanicStop,
     setBgmDuck,
     applyLiveSetting,
+    getBusVolumes,
+    setBusVolume,
+    getBusLevel,
+    setPaused,
   };
 }

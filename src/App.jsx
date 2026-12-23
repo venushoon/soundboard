@@ -20,6 +20,7 @@ import { CueGoBar } from './components/CuePanel.jsx';
 import { BackupButtons } from './components/EditPanels.jsx';
 import WindowPortal from './components/WindowPortal.jsx';
 import CuePlayerWindow from './components/CuePlayerWindow.jsx';
+import ShowConsole from './components/ShowConsole.jsx';
 
 let localFileSeq = 1;
 
@@ -56,6 +57,12 @@ const ambientShadowOf = ({ color, level }) => {
     '0 15px 25px rgba(0,0,0,0.5)',
   ].join(', ');
 };
+
+function ShowClock() {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => { const id = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(id); }, []);
+  return <time className="sb-clock">{[now.getHours(), now.getMinutes(), now.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')}</time>;
+}
 
 const SoundBoard = () => {
   const [mappings, setMappings] = useState(() => {
@@ -122,16 +129,19 @@ const SoundBoard = () => {
   const [exportNotice, setExportNotice] = useState(null);
   const [cuePopupWin, setCuePopupWin] = useState(null);
   const [mixerWin, setMixerWin] = useState(null);
-  const [view, setView] = useState('board');
+  const [view, setView] = useState('console');
   const [library, setLibrary] = useState({ categories: [], sounds: [] });
-  const [hydrated, setHydrated] = useState(false);
   const [hasBrowserBackup, setHasBrowserBackup] = useState(false);
   const hydratedRef = useRef(false);
+  // 저장 상태: 'ok' | 'offline'(불러오기 실패 — 저장 안 함) | 'failed'(저장 실패 — 재시도 중)
+  const [syncState, setSyncState] = useState('ok');
 
   const toastTimerRef = useRef(null);
   const importInputRef = useRef(null);
 
   const mappingsRef = useRef(mappings);
+  const viewRef = useRef('console');
+  useEffect(() => { viewRef.current = view; }, [view]);
   const settingsOpenRef = useRef(false);
   const sfxVolumeRef = useRef(sfxVolume);
 
@@ -166,7 +176,7 @@ const SoundBoard = () => {
     initAudioContext, bgmUIStates, sfxPlayingCodes, stopBGM, fadeOutBGM, seekBGM,
     stopBGMWithFade, getChannelLevel,
     handleBGMPlayback, toggleSfx, stopSfx, fadeOutSfx, getActiveBgmCodes, getPlayingSfxCodes, getPlaybackInfo, handlePanicStop: enginePanicStop,
-    applyLiveSetting, setBgmDuck,
+    applyLiveSetting, setBgmDuck, getBusVolumes, setBusVolume, getBusLevel, setPaused: setEnginePaused,
   } = useAudioEngine({ mappingsRef, sfxVolumeRef });
 
   // 멘트 중 덕킹(BGM 일시 줄이기) 상태와 토글
@@ -209,6 +219,7 @@ const SoundBoard = () => {
   useEffect(() => { libraryRef.current = library; }, [library]);
   const cueBuffersRef = useRef(new Map());
   const cueWarmRef = useRef(new Set());
+  const [, setWarmTick] = useState(0);
   const warmCueBuffer = useCallback((soundId) => {
     if (!soundId || cueBuffersRef.current.has(soundId) || cueWarmRef.current.has(soundId)) return;
     cueWarmRef.current.add(soundId);
@@ -218,6 +229,7 @@ const SoundBoard = () => {
         const blob = await api.fetchSoundBlob(soundId);
         const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
         cueBuffersRef.current.set(soundId, buf);
+        setWarmTick(t => t + 1);
       } catch { /* ignore */ } finally {
         cueWarmRef.current.delete(soundId);
       }
@@ -244,13 +256,26 @@ const SoundBoard = () => {
     };
   }, [warmCueBuffer]);
 
+  // 콘솔 표시 상태(공연 경과 시간·실제 실행된 큐 매핑): 탭 전환에도 유지되고,
+  // 단순 대기 선택(selectNextCue)이 아니라 실제 큐 실행(onCueFired) 시점에만 갱신한다.
+  const [showStartedAt, setShowStartedAt] = useState(null);
+  const [firedByCode, setFiredByCode] = useState({});
+  const [lastFiredCode, setLastFiredCode] = useState(null);
+  const handleCueFired = useCallback((item) => {
+    setShowStartedAt(v => v || Date.now());
+    if (item?.code) {
+      setFiredByCode(prev => (prev[item.code] === item.id ? prev : { ...prev, [item.code]: item.id }));
+      setLastFiredCode(item.code);
+    }
+  }, []);
+
   const {
     cueList, cueIndex, nextPlayableIndex, nextCueItem, nextCueCode,
     isCueMode, setIsCueMode,
     cueAddSelection, setCueAddSelection, isCueModeRef,
     triggerNextCue, playCueAtIndex, selectNextCue, stepNextCue,
     resetCue, addCue, addLocalCue, addDivider, addFadeCue, cancelCueTimers, updateCueItem, updateLocalCueByCode,
-    removeCue, moveCue, clearCueList, setCueList,
+    removeCue, moveCue, clearCueList, setCueList, setCueTimersPaused,
   } = useCueList({
     mappingsRef,
     playSfx: toggleSfx,
@@ -262,7 +287,15 @@ const SoundBoard = () => {
     showToast,
     onRemoveLocalCodes: handleRemoveLocalCodes,
     resolveCueSound,
+    onCueFired: handleCueFired,
   });
+
+  const handleResetCue = useCallback(() => {
+    resetCue();
+    setShowStartedAt(null);
+    setFiredByCode({});
+    setLastFiredCode(null);
+  }, [resetCue]);
 
   // 자판 키를 큐에 추가할 때 지금 그 키에 배치된 음원을 함께 기록한다(뱅크 독립).
   const handleAddCue = useCallback((code, memo = '') => {
@@ -275,6 +308,41 @@ const SoundBoard = () => {
       volume: m.volume,
     } : null);
   }, [addCue]);
+
+  // 큐가 참조하는 음원은 미리 디코딩해 둔다 — 첫 GO가 빗나가지 않게
+  useEffect(() => {
+    cueList.forEach(item => { if (item.soundId) warmCueBuffer(item.soundId); });
+  }, [cueList, library.sounds, warmCueBuffer]);
+
+  // 전체 일시정지: 소리와 자동 진행 타이머를 함께 멈춘다
+  const [isPaused, setIsPaused] = useState(false);
+  const pausedStateRef = useRef(false);
+  const applyPause = useCallback((on) => {
+    pausedStateRef.current = on;
+    setIsPaused(on);
+    setEnginePaused(on);
+    setCueTimersPaused(on);
+  }, [setEnginePaused, setCueTimersPaused]);
+
+  // GO: 연타로 두 큐가 나가지 않게 0.3초 보호. 일시정지 중에는 재개만 한다.
+  const lastGoRef = useRef(0);
+  const go = useCallback(() => {
+    if (pausedStateRef.current) { applyPause(false); return; }
+    const now = Date.now();
+    if (now - lastGoRef.current < 300) return;
+    lastGoRef.current = now;
+    triggerNextCue();
+  }, [applyPause, triggerNextCue]);
+  const fireCue = useCallback((idx) => {
+    if (pausedStateRef.current) applyPause(false);
+    playCueAtIndex(idx);
+  }, [applyPause, playCueAtIndex]);
+
+  const addLibraryCue = useCallback((soundId, memo = '') => {
+    const meta = (libraryRef.current?.sounds || []).find(s => s.id === soundId);
+    if (!meta) return;
+    addLocalCue({ code: `local_${soundId}_${Math.random().toString(36).slice(2, 8)}`, soundLabel: meta.name, audioType: meta.type, loop: false, volume: 1.0, memo, soundId });
+  }, [addLocalCue]);
 
   // 자판 음원(mappings) + 큐에 직접 등록된 로컬 음원을 통합한 전체 사운드 목록
   const allSounds = useMemo(() => {
@@ -553,7 +621,6 @@ const SoundBoard = () => {
     if (isCueMode) {
       closeCuePopupWindow();
     } else {
-      setView('board');
       openCuePopupWindow();
     }
   }, [isCueMode, closeCuePopupWindow, openCuePopupWindow]);
@@ -687,7 +754,7 @@ const SoundBoard = () => {
           }
         }
         hydratedRef.current = true;
-        setHydrated(true);
+        setSyncState('ok');
         // 브라우저→서버 마이그레이션 안내는 서버 저장 모드에서만 의미가 있다.
         // (브라우저 저장 모드에서는 localApi가 구 저장분을 첫 실행 때 자동 승계한다)
         if (STORAGE_MODE === 'server') {
@@ -698,21 +765,58 @@ const SoundBoard = () => {
         }
       } catch (e) {
         console.warn('서버 상태 불러오기 실패:', e);
-        showToast('서버에 연결할 수 없어 기본 자판으로 시작합니다', 'error');
-        hydratedRef.current = true;
-        setHydrated(true);
+        // hydratedRef를 세우지 않는다: 여기서 저장을 열면 빈 기본 자판이 저장된 배치를 덮어쓴다.
+        if (disposed) return;
+        setSyncState('offline');
+        retryId = setTimeout(hydrateFromServer, 5000);
       }
     };
+    let disposed = false;
+    let retryId = null;
     hydrateFromServer();
+    return () => { disposed = true; clearTimeout(retryId); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initAudioContext]);
+
+  // 저장 대기열: 종류별 최신 내용만 순서대로 보내고, 실패하면 알리고 5초마다 다시 보낸다
+  const pendingSavesRef = useRef({});
+  const savingRef = useRef(false);
+  const saveRetryRef = useRef(null);
+  const queueSave = useCallback((action, payload) => {
+    pendingSavesRef.current[action] = payload;
+    const flush = async () => {
+      if (savingRef.current) return;
+      savingRef.current = true;
+      clearTimeout(saveRetryRef.current);
+      let failed = false;
+      for (let key; !failed && (key = Object.keys(pendingSavesRef.current)[0]);) {
+        const data = pendingSavesRef.current[key];
+        try {
+          await api[key](data);
+          if (pendingSavesRef.current[key] === data) delete pendingSavesRef.current[key];
+        } catch { failed = true; }
+      }
+      savingRef.current = false;
+      setSyncState(failed ? 'failed' : 'ok');
+      if (failed) saveRetryRef.current = setTimeout(flush, 5000);
+    };
+    void flush();
+  }, []);
+  useEffect(() => () => clearTimeout(saveRetryRef.current), []);
+  // 저장이 안 된 상태로 창을 닫으려 하면 브라우저가 한 번 확인하게 한다
+  useEffect(() => {
+    if (syncState !== 'failed') return undefined;
+    const warn = (e) => { e.preventDefault(); };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [syncState]);
 
   // 서버 동기화: 자판 배치·볼륨 변경을 서버에 저장
   useEffect(() => {
     if (!hydratedRef.current) return;
     const id = setTimeout(() => {
       const activeAssign = sfxAssignmentsOf(mappings);
-      api.saveBoard({
+      queueSave('saveBoard', {
         mappings: mappings.map(({ code, soundId, soundLabel, loop, volume, color }) => ({ code, soundId: soundId || null, soundLabel, loop, volume, color: color || null })),
         sfxVolume,
         sfxBank,
@@ -720,17 +824,17 @@ const SoundBoard = () => {
           A: sfxBank === 'A' ? activeAssign : (banks.A || []),
           B: sfxBank === 'B' ? activeAssign : (banks.B || []),
         },
-      }).catch(() => {});
+      });
     }, 600);
     return () => clearTimeout(id);
-  }, [mappings, sfxVolume, sfxBank, banks]);
+  }, [mappings, sfxVolume, sfxBank, banks, queueSave]);
 
   // 서버 동기화: 큐 목록 변경을 서버에 저장
   useEffect(() => {
     if (!hydratedRef.current) return;
-    const id = setTimeout(() => { api.saveCues(cueList).catch(() => {}); }, 600);
+    const id = setTimeout(() => queueSave('saveCues', cueList), 600);
     return () => clearTimeout(id);
-  }, [cueList]);
+  }, [cueList, queueSave]);
 
   // 이전 브라우저 저장분(IndexedDB)을 서버로 한 번에 옮기기
   const handleMigrateBrowserData = useCallback(async () => {
@@ -775,6 +879,7 @@ const SoundBoard = () => {
     if (!soundObj || !soundObj.audioBuffer || soundObj.isDecoding) return;
 
     if (isDown) {
+      if (pausedStateRef.current) applyPause(false);
       setActiveKeys(prev => new Set(prev).add(code));
       if (soundObj.type === 'sfx') {
         toggleSfx(soundObj);
@@ -788,14 +893,36 @@ const SoundBoard = () => {
         return next;
       });
     }
-  }, [toggleSfx, handleBGMPlayback]);
+  }, [toggleSfx, handleBGMPlayback, applyPause]);
 
+  // 전체 정지: 첫 번째는 1.5초 페이드, 2초 안에 한 번 더 누르면 즉시 끊는다
+  const lastPanicRef = useRef(0);
+  const [panicFading, setPanicFading] = useState(false);
+  const panicTimerRef = useRef(null);
   const handlePanicStop = useCallback(() => {
-    enginePanicStop();
+    const now = Date.now();
+    const bgm = getActiveBgmCodes();
+    const pausedBgm = Object.keys(bgmUIStates).filter(code => bgmUIStates[code] === 'paused');
+    const sfx = getPlayingSfxCodes();
+    const hard = pausedStateRef.current || now - lastPanicRef.current < 2000 || (!bgm.length && !sfx.length);
+    lastPanicRef.current = now;
     cancelCueTimers();
     setActiveKeys(new Set());
-    showToast('전체 정지되었습니다', 'success');
-  }, [enginePanicStop, cancelCueTimers, showToast]);
+    clearTimeout(panicTimerRef.current);
+    setPanicFading(!hard);
+    if (!hard) panicTimerRef.current = setTimeout(() => setPanicFading(false), 1600);
+    if (hard) {
+      enginePanicStop();
+      applyPause(false);
+      showToast('즉시 정지했습니다', 'success');
+      return;
+    }
+    // 개별 일시정지된 배경음은 페이드할 것이 없으므로 바로 내린다
+    pausedBgm.forEach(code => stopBGM(code));
+    bgm.forEach(code => fadeOutBGM(code, 1.5));
+    sfx.forEach(code => fadeOutSfx(code, 1.5));
+    showToast('페이드 정지 중 · 한 번 더 누르면 즉시 정지', 'success');
+  }, [enginePanicStop, cancelCueTimers, showToast, getActiveBgmCodes, getPlayingSfxCodes, fadeOutBGM, fadeOutSfx, applyPause, bgmUIStates, stopBGM]);
 
   useEffect(() => {
     // 슬라이더(range)는 텍스트 입력이 아니므로 제외한다 — 앰비언트 밝기 슬라이더에
@@ -811,17 +938,26 @@ const SoundBoard = () => {
       if (isTypingTarget(document)) return;
       if (settingsOpenRef.current) return;
       if (e.code === 'Escape') { e.preventDefault(); handlePanicStop(); return; }
-      if (isCueModeRef.current && e.code === 'Space') {
+      const inConsole = viewRef.current === 'console';
+      if ((inConsole || isCueModeRef.current) && e.code === 'Space') {
         e.preventDefault();
-        triggerNextCue();
+        if (!e.repeat) go();
         return;
       }
+      if (inConsole && (e.code === 'ArrowUp' || e.code === 'ArrowDown')) {
+        e.preventDefault();
+        stepNextCue(e.code === 'ArrowUp' ? -1 : 1);
+        return;
+      }
+      if (inConsole && e.code === 'KeyP') { e.preventDefault(); if (!e.repeat) applyPause(!pausedStateRef.current); return; }
       if (e.code === 'Backquote') { e.preventDefault(); toggleDuck(); return; }
       if (e.repeat) return;
       handleSoundAction(e.code, true);
     };
     const handleKeyUp = (e) => {
       if (isTypingTarget(document) || settingsOpenRef.current) return;
+      // 포커스가 남은 버튼이 Space를 떼는 순간 눌리지 않게 한다
+      if (e.code === 'Space' && (viewRef.current === 'console' || isCueModeRef.current)) e.preventDefault();
       handleSoundAction(e.code, false);
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -830,7 +966,7 @@ const SoundBoard = () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, [handleSoundAction, triggerNextCue, handlePanicStop, isCueModeRef, toggleDuck]);
+  }, [handleSoundAction, go, stepNextCue, applyPause, handlePanicStop, isCueModeRef, toggleDuck]);
 
   // 독립 큐플레이어 창에서의 키보드 단축키 핸들러
   const handlePopupKeyDown = useCallback((e, popupDoc) => {
@@ -847,7 +983,7 @@ const SoundBoard = () => {
     }
     if (e.code === 'Space') {
       e.preventDefault();
-      triggerNextCue();
+      if (!e.repeat) go();
       return;
     }
     if (e.code === 'Backquote') {
@@ -867,11 +1003,12 @@ const SoundBoard = () => {
     }
     if (e.repeat) return;
     handleSoundAction(e.code, true);
-  }, [handlePanicStop, triggerNextCue, stepNextCue, handleSoundAction, toggleDuck]);
+  }, [handlePanicStop, go, stepNextCue, handleSoundAction, toggleDuck]);
 
   const handlePopupKeyUp = useCallback((e, popupDoc) => {
     const activeTag = popupDoc?.activeElement?.tagName;
     if (['INPUT', 'SELECT', 'TEXTAREA'].includes(activeTag)) return;
+    if (e.code === 'Space') e.preventDefault();
     handleSoundAction(e.code, false);
   }, [handleSoundAction]);
 
@@ -969,7 +1106,13 @@ const SoundBoard = () => {
 
   const handleUnassignSound = useCallback((soundId) => {
     setMappings(prev => prev.map(s => (s.soundId === soundId ? { ...s, audioBuffer: null, soundId: null, ...EMPTY_PLAY_META } : s)));
-  }, []);
+    setBanks(prev => {
+      const clearArr = (arr) => (Array.isArray(arr) ? arr.map(a => (a.soundId === soundId ? { ...a, soundId: null } : a)) : arr);
+      return { A: clearArr(prev.A), B: clearArr(prev.B) };
+    });
+    setCueList(prev => prev.map(c => (c.soundId === soundId ? { ...c, soundId: null } : c)));
+    cueBuffersRef.current.delete(soundId);
+  }, [setCueList]);
 
   const requestDeleteSound = useCallback((code) => setPendingDeleteCode(code), []);
   const cancelDeleteSound = useCallback(() => setPendingDeleteCode(null), []);
@@ -1225,6 +1368,22 @@ const SoundBoard = () => {
   }, [applyLiveSetting, updateLocalCueByCode]);
 
   const getSound = useCallback((code) => allSounds.find(s => s.code === code), [allSounds]);
+  const getCueBuffer = (item) => {
+    if (!item?.code) return null;
+    if (item.soundId) {
+      return mappings.find(s => s.soundId === item.soundId)?.audioBuffer || cueBuffersRef.current.get(item.soundId) || null;
+    }
+    return getSound(item.code)?.audioBuffer || null;
+  };
+  // 콘솔에서 음원의 페이드·게인을 바꾸면 라이브러리와 자판에 함께 반영한다
+  const handleSoundPatch = async (soundId, patch) => {
+    try {
+      await libraryAction('updateSound', soundId, patch);
+      const st = await api.getState();
+      const meta = st.sounds.find(s => s.id === soundId);
+      if (meta) setMappings(prev => prev.map(m => (m.soundId === soundId ? { ...m, ...playMetaOf(meta) } : m)));
+    } catch { showToast('음원 설정을 저장하지 못했습니다', 'error'); }
+  };
   const isPopupOpen = !!(cuePopupWin && !cuePopupWin.closed);
   const isMixerPopupOpen = !!(mixerWin && !mixerWin.closed);
   const bankAssignedCount = (b) => (b === sfxBank
@@ -1248,6 +1407,14 @@ const SoundBoard = () => {
 
   return (
     <div className="h-screen sm:h-[100dvh] flex flex-col bg-[#1e232a] text-slate-200 font-sans overflow-hidden">
+
+      {syncState !== 'ok' && (
+        <div role="alert" className="flex-shrink-0 bg-rose-900 text-rose-50 text-sm font-semibold text-center px-3 py-2">
+          {syncState === 'offline'
+            ? '⚠️ 저장된 자판을 불러오지 못했습니다. 지금 바꾸는 내용은 저장되지 않으며, 5초마다 다시 연결합니다.'
+            : '⚠️ 변경 내용을 저장하지 못했습니다. 이 창을 닫지 마세요. 5초마다 다시 저장합니다.'}
+        </div>
+      )}
 
       {/* 독립 팝업 창 포털 렌더링 */}
       {isCueMode && isPopupOpen && (
@@ -1277,11 +1444,11 @@ const SoundBoard = () => {
             nextCueItem={nextCueItem}
             cueAddSelection={cueAddSelection}
             setCueAddSelection={setCueAddSelection}
-            triggerNextCue={triggerNextCue}
-            playCueAtIndex={playCueAtIndex}
+            triggerNextCue={go}
+            playCueAtIndex={fireCue}
             selectNextCue={selectNextCue}
             stepNextCue={stepNextCue}
-            resetCue={resetCue}
+            resetCue={handleResetCue}
             addCue={handleAddCue}
             addDivider={addDivider}
             addFadeCue={addFadeCue}
@@ -1289,6 +1456,7 @@ const SoundBoard = () => {
             removeCue={removeCue}
             moveCue={moveCue}
             clearCueList={clearCueList}
+            locked={showMode}
             onCloseWindow={closeCuePopupWindow}
           />
         </WindowPortal>
@@ -1330,7 +1498,7 @@ const SoundBoard = () => {
       )}
 
       {toast && (
-        <div className="fixed top-24 left-1/2 transform -translate-x-1/2 z-50 animate-toast pointer-events-none" role="status" aria-live="polite">
+        <div className={`fixed ${syncState === 'ok' ? 'top-2' : 'top-12'} left-1/2 transform -translate-x-1/2 z-50 animate-toast pointer-events-none`} role="status" aria-live="polite">
           <div className={`px-4 py-3 rounded-full shadow-2xl border flex items-center gap-3 backdrop-blur-md ${
             toast.type === 'error' ? 'bg-rose-900/90 border-rose-500/50 text-rose-100' : 'bg-emerald-900/90 border-emerald-500/50 text-emerald-100'
           }`}>
@@ -1391,67 +1559,18 @@ const SoundBoard = () => {
         />
       )}
 
-      <header className="flex-shrink-0 p-3 sm:p-5 border-b border-black/40 bg-[#171a1f] z-30 shadow-md">
-        <div className="max-w-6xl mx-auto flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-          <div>
-            <h1 className="text-2xl font-extrabold tracking-tight flex items-center gap-2">
-              <span className="text-3xl">⌨️</span> 기계식 사운드보드
-            </h1>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
-            <button
-              onClick={() => setView('board')}
-              aria-pressed={view === 'board'}
-              className={`px-4 py-2.5 rounded-lg font-bold text-sm transition-all border-b-4 active:border-b-0 active:translate-y-1 ${view === 'board' ? 'bg-emerald-500 border-emerald-700 text-white' : 'bg-slate-700 border-slate-900 text-slate-200'}`}
-            >
-              ⌨️ 자판
-            </button>
-            <button
-              onClick={() => setView('library')}
-              aria-pressed={view === 'library'}
-              className={`px-4 py-2.5 rounded-lg font-bold text-sm transition-all border-b-4 active:border-b-0 active:translate-y-1 ${view === 'library' ? 'bg-emerald-500 border-emerald-700 text-white' : 'bg-slate-700 border-slate-900 text-slate-200'}`}
-            >
-              📚 라이브러리
-            </button>
-            <button
-              onClick={handleToggleCueMode}
-              aria-pressed={isCueMode}
-              className={`px-4 py-2.5 rounded-lg font-bold text-sm transition-all flex items-center gap-1.5 border-b-4 active:border-b-0 active:translate-y-1 ${
-                isCueMode ? 'bg-purple-600 border-purple-800 text-white shadow-[0_0_15px_rgba(168,85,247,0.4)]' : 'bg-slate-700 border-slate-900 text-slate-200'
-              }`}
-              title="독립 팝업 창으로 큐플레이어를 실행합니다"
-            >
-              🎬 {isCueMode ? '큐 모드 닫기' : '큐 모드'}
-            </button>
-            <button
-              onClick={handlePanicStop}
-              className="px-4 py-2.5 rounded-lg font-bold text-sm bg-rose-600 border-b-4 border-rose-800 text-white active:border-b-0 active:translate-y-1 transition-all flex items-center gap-1.5"
-              title="재생 중인 모든 소리를 즉시 정지 (Esc)"
-            >
-              🛑 전체 정지
-            </button>
-            <div className="flex overflow-hidden rounded-lg border-b-4 border-slate-900" role="group" aria-label="모드 전환">
-              <button
-                onClick={() => changeUiMode('edit')}
-                aria-pressed={!showMode}
-                title="키 설정·라이브러리 수정이 가능합니다"
-                className={`px-4 py-2.5 font-bold text-sm transition-all ${
-                  !showMode ? 'bg-emerald-500 text-white shadow-[0_0_15px_rgba(16,185,129,0.4)]' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'
-                }`}
-              >
-                🛠 설정 모드
-              </button>
-              <button
-                onClick={() => changeUiMode('show')}
-                aria-pressed={showMode}
-                title="공연 중 실수로 설정이 바뀌지 않게 잠급니다"
-                className={`px-4 py-2.5 font-bold text-sm transition-all ${
-                  showMode ? 'bg-rose-600 text-white shadow-[0_0_15px_rgba(244,63,94,0.4)]' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'
-                }`}
-              >
-                🎭 공연 모드
-              </button>
-            </div>
+      <header className="sb-head">
+        <h1>사운드보드</h1>
+        <nav className="sb-tabs">
+          {[['console', '큐 콘솔'], ['board', '자판'], ['library', '라이브러리']].map(([k, label]) => (
+            <button key={k} onClick={() => setView(k)} aria-pressed={view === k}>{label}</button>
+          ))}
+        </nav>
+        <ShowClock />
+        <div className="sb-tools">
+          <button onClick={handleToggleCueMode} aria-pressed={isCueMode} title="큐 편집·모니터용 별도 창">{isCueMode ? '큐 창 닫기' : '큐 창'}</button>
+          <button className="sb-lock" onClick={() => changeUiMode(showMode ? 'edit' : 'show')} aria-pressed={showMode} title="공연 중 실수로 설정이 바뀌지 않게 잠급니다">{showMode ? '공연 모드 잠김' : '공연 모드 잠금'}</button>
+          {view === 'board' && (
             <div className="relative">
               <button
                 onClick={() => setAmbientOpen(o => !o)}
@@ -1508,21 +1627,41 @@ const SoundBoard = () => {
                 </>
               )}
             </div>
-          </div>
+          )}
+          {view !== 'console' && <button className="sb-stop" onClick={handlePanicStop} title="Esc">전체 정지</button>}
         </div>
       </header>
 
-      <main className="flex-grow p-3 lg:p-6 overflow-y-auto overflow-x-auto z-10 custom-scrollbar flex flex-col items-center justify-start">
+      <main className="sb-main flex-grow p-3 lg:p-4 overflow-y-auto overflow-x-auto z-10 custom-scrollbar flex flex-col items-center justify-start">
 
-        {isCueMode && (
+        {view === 'console' && (
+          <ShowConsole
+            cueList={cueList} cueIndex={cueIndex} nextPlayableIndex={nextPlayableIndex}
+            getSound={getSound} library={library.sounds} mappings={mappings}
+            getBuffer={getCueBuffer} go={go} fireCue={fireCue} selectNextCue={selectNextCue} resetCue={handleResetCue}
+            showStartedAt={showStartedAt} firedByCode={firedByCode} lastFiredCode={lastFiredCode}
+            addCue={handleAddCue} addLibraryCue={addLibraryCue} addFadeCue={addFadeCue} addDivider={addDivider}
+            updateCueItem={updateCueItem} removeCue={removeCue} moveCue={moveCue}
+            onSoundPatch={handleSoundPatch}
+            bgmUIStates={bgmUIStates} sfxPlayingCodes={sfxPlayingCodes} getPlaybackInfo={getPlaybackInfo}
+            stopCode={(code) => { stopBGMWithFade(code); stopSfx(code); }}
+            locked={showMode} paused={isPaused} togglePause={() => applyPause(!pausedStateRef.current)} panic={handlePanicStop} panicFading={panicFading}
+            onPad={(code) => { handleSoundAction(code, true); handleSoundAction(code, false); }}
+            sfxBank={sfxBank} switchSfxBank={switchSfxBank}
+            getBusVolumes={getBusVolumes} setBusVolume={setBusVolume} getBusLevel={getBusLevel}
+            isDucking={isDucking} toggleDuck={toggleDuck}
+          />
+        )}
+
+        {isCueMode && view === 'board' && (
           <CueGoBar
             cueList={cueList}
             cueIndex={cueIndex}
             nextPlayableIndex={nextPlayableIndex}
             nextCueItem={nextCueItem}
             getSound={getSound}
-            resetCue={resetCue}
-            triggerNextCue={triggerNextCue}
+            resetCue={handleResetCue}
+            triggerNextCue={go}
             isPopupOpen={isPopupOpen}
             onFocusOrReopenPopup={openCuePopupWindow}
           />
@@ -1552,7 +1691,7 @@ const SoundBoard = () => {
         )}
 
         <div
-          className={`bg-[#2a303c] p-4 sm:p-6 lg:p-8 rounded-2xl shadow-[inset_0_4px_10px_rgba(255,255,255,0.05),0_15px_25px_rgba(0,0,0,0.5)] border border-slate-600/30 flex-col xl:flex-row flex-wrap gap-6 xl:gap-10 transition-[box-shadow,border-color] duration-700 ${view === 'library' ? 'hidden' : 'flex'}`}
+          className={`sb-plate bg-[#10252a] p-4 sm:p-6 lg:p-8 rounded-2xl shadow-[inset_0_4px_10px_rgba(255,255,255,0.05),0_15px_25px_rgba(0,0,0,0.5)] border border-slate-600/30 flex-col xl:flex-row flex-wrap gap-6 xl:gap-10 transition-[box-shadow,border-color] duration-700 ${view !== 'board' ? 'hidden' : 'flex'}`}
           style={showMode && ambient.on ? { boxShadow: ambientShadowOf(ambient), borderColor: `rgba(${ambientRgbOf(ambient.color).join(',')},${Math.min(0.45 * ambient.level, 0.8)})` } : undefined}
         >
 
@@ -1588,7 +1727,7 @@ const SoundBoard = () => {
               </div>
               </div>
             </div>
-            <div className="flex flex-col gap-3 sm:gap-4 bg-[#222731] p-4 sm:p-6 rounded-xl shadow-inner border border-black/20">
+            <div className="flex flex-col gap-3 sm:gap-4 bg-[#0b1c20] p-4 sm:p-6 rounded-xl shadow-inner border border-black/20">
               <div className="flex gap-3 sm:gap-4 ml-0">
                 {['KeyQ', 'KeyW', 'KeyE', 'KeyR', 'KeyT'].map(code => (
                   <KeycapButton key={code} sound={getSound(code)} isActive={activeKeys.has(code)} bgmUIState={sfxPlayingCodes.has(code) ? 'playing' : null} isCueTarget={isCueMode && nextCueCode === code} onAction={handleSoundAction} locked={showMode} onOpenSettings={setSettingsCode} />
@@ -1611,7 +1750,7 @@ const SoundBoard = () => {
             <h2 className="text-lg font-bold mb-4 text-slate-400 flex items-center gap-2 ml-2">
               숫자 키패드 <span className="text-[10px] font-normal text-blue-400 bg-blue-400/10 px-2 py-0.5 rounded">BGM 제어</span>
             </h2>
-            <div className="grid grid-cols-3 gap-3 sm:gap-4 bg-[#222731] p-4 sm:p-6 rounded-xl shadow-inner border border-black/20 w-fit">
+            <div className="grid grid-cols-3 gap-3 sm:gap-4 bg-[#0b1c20] p-4 sm:p-6 rounded-xl shadow-inner border border-black/20 w-fit">
               {['Numpad7', 'Numpad8', 'Numpad9', 'Numpad4', 'Numpad5', 'Numpad6', 'Numpad1', 'Numpad2', 'Numpad3'].map(code => (
                 <KeycapButton key={code} sound={getSound(code)} isActive={activeKeys.has(code)} bgmUIState={bgmUIStates[code]} isCueTarget={isCueMode && nextCueCode === code} onAction={handleSoundAction} locked={showMode} onOpenSettings={setSettingsCode} />
               ))}
@@ -1645,7 +1784,7 @@ const SoundBoard = () => {
         )}
       </main>
 
-      <BgmFooter
+      {view !== 'console' && <BgmFooter
         bgmUIStates={bgmUIStates}
         getSound={getSound}
         getPlaybackInfo={getPlaybackInfo}
@@ -1654,7 +1793,7 @@ const SoundBoard = () => {
         stopBGM={stopBGM}
         seekBGM={seekBGM}
         handleSettingChange={handleSettingChange}
-      />
+      />}
 
       <style>{`
         @keyframes toast-slide { 0%, 100% { transform: translate(-50%, -100%); opacity: 0; } 10%, 90% { transform: translate(-50%, 0); opacity: 1; } }

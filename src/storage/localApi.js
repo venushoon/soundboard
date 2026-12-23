@@ -334,16 +334,15 @@ export const localApi = {
   },
   async analyzeAll() {
     const m = loadMeta();
-    let updated = 0;
+    let analyzed = 0;
     for (const sound of m.sounds) {
-      if (typeof sound.loudnessLufs === 'number') continue;
       const blob = await idbGet(sound.id).catch(() => null);
       if (!blob) continue;
       await analyzeAndFill(sound, blob);
-      updated++;
+      analyzed++;
     }
     persist();
-    return { ok: true, updated };
+    return { ok: true, analyzed, total: m.sounds.length };
   },
   async saveBoard(board) {
     const m = loadMeta();
