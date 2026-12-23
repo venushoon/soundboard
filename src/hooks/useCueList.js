@@ -169,9 +169,10 @@ export function useCueList({ mappingsRef, playSfx, handleBGMPlayback, fadeOutBGM
     if (item.soundId && resolveCueSound) {
       try { soundObj = resolveCueSound(item); } catch { soundObj = null; }
     }
-    if (!soundObj) soundObj = mappingsRef.current.find(s => s.code === item.code);
+    // 지정한 음원이 준비되지 않았다고 같은 키의 '다른' 음원을 대신 내지는 않는다
+    if (!soundObj) soundObj = mappingsRef.current.find(s => s.code === item.code && (!item.soundId || s.isLocalCue || s.soundId === item.soundId));
     if (!soundObj || !soundObj.audioBuffer) {
-      showToast('등록되지 않은 음원입니다. 다음 큐로 건너뜁니다.', 'error');
+      showToast('음원이 준비되지 않아 재생하지 못했습니다. 다음 큐로 넘어갑니다.', 'error');
       return 0;
     }
     // 큐는 항상 '재생'이다 — 같은 음원이 울리는 중이어도 끄지 않고 처음부터 다시 낸다

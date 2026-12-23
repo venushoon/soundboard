@@ -108,8 +108,10 @@ function Commit({ value, onCommit, ...rest }) {
 
 const seconds = (v, max = 60) => Math.min(max, Math.max(0, Math.round((Number(v) || 0) * 10) / 10));
 
+const READY_LABEL = { loading: '불러오는 중', failed: '불러오기 실패', missing: '음원 없음' };
+
 export default function ShowConsole({
-  cueList, cueIndex, nextPlayableIndex, getSound, library, mappings, getBuffer,
+  cueList, cueIndex, nextPlayableIndex, getSound, library, mappings, getBuffer, cueReady,
   go, fireCue, selectNextCue, resetCue, showStartedAt, firedByCode, lastFiredCode,
   addCue, addLibraryCue, addFadeCue, addDivider, updateCueItem, removeCue, moveCue, onSoundPatch,
   bgmUIStates, sfxPlayingCodes, getPlaybackInfo, stopCode,
@@ -254,6 +256,7 @@ export default function ShowConsole({
                     return <tr key={item.id} className={`div ${cls}`} onClick={pick}><td colSpan={6}>{item.title}</td></tr>;
                   }
                   const s = soundOfItem(item);
+                  const ready = cueReady.of(item);
                   const dur = item.type === 'fade' ? item.seconds : durationOf(item);
                   return (
                     <tr key={item.id} className={cls} onClick={pick} onDoubleClick={locked ? undefined : () => fireCue(i)}>
@@ -263,7 +266,7 @@ export default function ShowConsole({
                       <td className="r">{item.loop ? '반복' : dur == null ? '-' : `${formatTime(dur)}.${Math.floor((dur % 1) * 10)}`}</td>
                       <td className="m">{item.preWaitSec > 0 ? `${item.preWaitSec}초 뒤 · ` : ''}{CONTINUE_LABEL[item.continueMode]}</td>
                       <td className="s">
-                        {live ? <>{bgmUIStates[item.code] === 'fading' ? '페이드' : bgmUIStates[item.code] === 'paused' ? '멈춤' : '재생 중'}<i style={{ width: `${progressOf(item.code) * 100}%` }} /></> : isNext ? '대기' : i <= cueIndex ? '끝남' : ''}
+                        {live ? <>{bgmUIStates[item.code] === 'fading' ? '페이드' : bgmUIStates[item.code] === 'paused' ? '멈춤' : '재생 중'}<i style={{ width: `${progressOf(item.code) * 100}%` }} /></> : ready !== 'ready' ? <span className={ready === 'loading' ? 'sc-loading' : 'sc-bad'}>{READY_LABEL[ready]}</span> : isNext ? '대기' : i <= cueIndex ? '끝남' : <span className="sc-ready">준비됨</span>}
                       </td>
                     </tr>
                   );
@@ -293,6 +296,12 @@ export default function ShowConsole({
                 <button onClick={() => addDivider('식순 구분')}>+ 구분선</button>
               </>
             )}
+            {cueReady.total > 0 && (
+              <span className={`sc-readiness ${cueReady.ready === cueReady.total ? 'ok' : 'bad'}`} role="status">
+                {cueReady.ready === cueReady.total ? '✓' : '⚠'} 큐 {cueReady.total}개 중 {cueReady.ready}개 준비됨
+              </span>
+            )}
+            {cueReady.failed && <button onClick={cueReady.retry}>다시 불러오기</button>}
             <span className="sc-elapsed">진행 {formatTime(elapsedShow)}</span>
             <button disabled={locked} title={locked ? '공연 모드에서는 잠깁니다' : undefined} onClick={() => { resetCue(); setSelectedId(null); }}>처음으로</button>
           </div>

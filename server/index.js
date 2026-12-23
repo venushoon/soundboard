@@ -130,6 +130,7 @@ function loadDB() {
     db.board.mappings = DEFAULT_BOARD.map(m => ({ ...m }));
   }
   if (!Array.isArray(db.cueList)) db.cueList = [];
+  if (!db.revs) { db.revs = { board: Date.now(), cues: Date.now() }; if (fs.existsSync(DB_PATH)) saveDB(); }
   for (const cat of db.categories) fs.mkdirSync(categoryFolder(cat), { recursive: true });
   seedIfEmpty();
 }
@@ -199,8 +200,11 @@ app.get('/api/state', (req, res) => {
     sounds: db.sounds.map(publicSound),
     board: db.board,
     cueList: db.cueList,
+    revs: db.revs,
   });
 });
+
+app.get('/api/revs', (req, res) => res.json(db.revs));
 
 app.get('/api/stats', (req, res) => {
   const totalBytes = db.sounds.reduce((a, s) => a + (s.size || 0), 0);
@@ -357,29 +361,44 @@ app.get('/api/sounds/:id/file', (req, res) => {
 });
 
 // ----- board & cues -----
+// 두 기기 동시 편집 보호: 클라이언트는 자기가 불러온 버전(baseRev)을 함께 보낸다.
+// 그 사이 다른 곳에서 바뀌었으면 덮어쓰지 않고 409로 알린다. 내용이 같으면 버전을 올리지 않는다.
+function commitShared(res, kind, current, next, baseRev, apply) {
+  if (JSON.stringify(current) === JSON.stringify(next)) return res.json({ ok: true, rev: db.revs[kind] });
+  if (baseRev !== db.revs[kind]) return res.status(409).json({ error: '다른 기기에서 먼저 바뀌었습니다. 새로고침해 주세요', rev: db.revs[kind] });
+  apply(next);
+  db.revs[kind] = Math.max(Date.now(), db.revs[kind] + 1);
+  saveDB();
+  return res.json({ ok: true, rev: db.revs[kind] });
+}
+// 이미 삭제된 음원을 가리키는 연결은 비운다
+const liveSoundId = (id) => (id && db.sounds.some(s => s.id === id) ? id : null);
+
 app.put('/api/board', (req, res) => {
-  const { mappings, sfxVolume } = req.body || {};
+  const { mappings, sfxVolume, baseRev } = req.body || {};
+  const next = { ...db.board };
   const cleanAssign = (arr) => (Array.isArray(arr) ? arr : []).filter(a => a && typeof a.code === 'string').map(a => ({
-    code: String(a.code), soundId: a.soundId || null,
+    code: String(a.code), soundId: liveSoundId(a.soundId),
     soundLabel: typeof a.soundLabel === 'string' ? a.soundLabel : '',
     loop: !!a.loop, volume: typeof a.volume === 'number' ? a.volume : 1.0,
     color: /^bg-[a-z]+-\d{3}$/.test(a.color || '') ? a.color : null,
   }));
-  if (Array.isArray(mappings) && mappings.length) db.board.mappings = cleanAssign(mappings);
-  if (typeof sfxVolume === 'number') db.board.sfxVolume = sfxVolume;
+  if (Array.isArray(mappings) && mappings.length) next.mappings = cleanAssign(mappings);
+  if (typeof sfxVolume === 'number') next.sfxVolume = sfxVolume;
   // 효과음 뱅크: 현재 뱅크 + 뱅크별 배치(A/B)를 함께 저장한다
-  if (req.body?.sfxBank === 'A' || req.body?.sfxBank === 'B') db.board.sfxBank = req.body.sfxBank;
+  if (req.body?.sfxBank === 'A' || req.body?.sfxBank === 'B') next.sfxBank = req.body.sfxBank;
   if (req.body?.banks && typeof req.body.banks === 'object') {
-    db.board.banks = { A: cleanAssign(req.body.banks.A), B: cleanAssign(req.body.banks.B) };
+    next.banks = { A: cleanAssign(req.body.banks.A), B: cleanAssign(req.body.banks.B) };
   }
-  saveDB();
-  res.json({ ok: true });
+  commitShared(res, 'board', db.board, next, baseRev, (v) => { db.board = v; });
 });
 
 app.put('/api/cues', (req, res) => {
-  if (Array.isArray(req.body?.cueList)) db.cueList = req.body.cueList.filter(c => c && (typeof c === 'object' || typeof c === 'string'));
-  saveDB();
-  res.json({ ok: true });
+  if (!Array.isArray(req.body?.cueList)) return res.status(400).json({ error: '요청 형식이 올바르지 않습니다' });
+  const next = req.body.cueList
+    .filter(c => c && (typeof c === 'object' || typeof c === 'string'))
+    .map(c => (c.soundId ? { ...c, soundId: liveSoundId(c.soundId) } : c));
+  commitShared(res, 'cues', db.cueList, next, req.body.baseRev, (v) => { db.cueList = v; });
 });
 
 // 오류는 앱이 읽을 수 있는 JSON으로 돌려준다

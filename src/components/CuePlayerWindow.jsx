@@ -102,6 +102,7 @@ export default function CuePlayerWindow({
   moveCue,
   clearCueList,
   locked = false,
+  cueReady,
   onCloseWindow,
 }) {
   const [memoInput, setMemoInput] = useState('');
@@ -820,6 +821,12 @@ export default function CuePlayerWindow({
                     {isCurrentlyPlaying && (
                       <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-[10px] font-bold flex-shrink-0">
                         🔊 송출 중
+                      </span>
+                    )}
+
+                    {cueReady.of(item) !== 'ready' && (
+                      <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/60 text-rose-200 text-[10px] font-bold flex-shrink-0">
+                        {{ loading: '불러오는 중', failed: '불러오기 실패', missing: '음원 없음' }[cueReady.of(item)]}
                       </span>
                     )}
 

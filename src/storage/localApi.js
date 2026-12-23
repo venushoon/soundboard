@@ -272,6 +272,8 @@ export const localApi = {
     const m = loadMeta();
     return structuredClone({ categories: m.categories, sounds: m.sounds, board: m.board, cueList: m.cueList });
   },
+  // 브라우저 저장 모드는 다른 기기와 공유하지 않으므로 버전 비교가 없다
+  async getRevs() { return null; },
   async createCategory(name) {
     const m = loadMeta();
     const trimmed = String(name || '').trim();

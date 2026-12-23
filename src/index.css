@@ -87,7 +87,7 @@
 .sc td.t { font-weight: 700; max-width: 0; width: 38%; overflow: hidden; text-overflow: ellipsis; }
 .sc td.m { color: #a9adb2; }
 .sc .r { text-align: right; }
-.sc td.s { width: 78px; font-weight: 800; position: relative; }
+.sc td.s { width: 104px; font-weight: 800; position: relative; }
 .sc td.s i { position: absolute; left: 0; bottom: 0; height: 3px; background: #5fe08a; }
 .sc tr.done td { color: #74787e; }
 .sc tr.sel td:first-child { box-shadow: inset 4px 0 0 #e8e9ea; }
@@ -99,6 +99,12 @@
 .sc-empty { padding: 28px; text-align: center; color: #a9adb2; display: flex; flex-direction: column; gap: 12px; align-items: center; }
 .sc-listbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 12px; border-top: 1px solid #101112; }
 .sc-listbar select { max-width: 190px; }
+.sc-readiness { font-weight: 800; white-space: nowrap; }
+.sc-readiness.ok { color: #5fe08a; }
+.sc-readiness.bad { color: #ff9a8f; }
+.sc-ready { color: #7f868d; font-weight: 600; }
+.sc-loading { color: #f2c14e; }
+.sc-bad { color: #ff9a8f; }
 .sc-elapsed { margin-left: auto; color: #a9adb2; font-weight: 700; }
 .sc-insp { padding: 10px 14px; display: flex; flex-direction: column; gap: 7px; overflow-y: auto; min-height: 0; }
 .sc-insp > * { flex-shrink: 0; }

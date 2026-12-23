@@ -134,7 +134,10 @@ const SoundBoard = () => {
   const [hasBrowserBackup, setHasBrowserBackup] = useState(false);
   const hydratedRef = useRef(false);
   // 저장 상태: 'ok' | 'offline'(불러오기 실패 — 저장 안 함) | 'failed'(저장 실패 — 재시도 중)
+  //           | 'conflict'(다른 기기에서 먼저 바뀜 — 새로고침 전까지 저장 안 함)
   const [syncState, setSyncState] = useState('ok');
+  const conflictRef = useRef(false);
+  const revsRef = useRef({}); // 이 화면이 알고 있는 서버 버전 { board, cues }
 
   const toastTimerRef = useRef(null);
   const importInputRef = useRef(null);
@@ -219,6 +222,7 @@ const SoundBoard = () => {
   useEffect(() => { libraryRef.current = library; }, [library]);
   const cueBuffersRef = useRef(new Map());
   const cueWarmRef = useRef(new Set());
+  const cueFailRef = useRef(new Map()); // 불러오기에 실패한 음원: soundId -> 실패 횟수
   const [, setWarmTick] = useState(0);
   const warmCueBuffer = useCallback((soundId) => {
     if (!soundId || cueBuffersRef.current.has(soundId) || cueWarmRef.current.has(soundId)) return;
@@ -229,12 +233,20 @@ const SoundBoard = () => {
         const blob = await api.fetchSoundBlob(soundId);
         const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
         cueBuffersRef.current.set(soundId, buf);
-        setWarmTick(t => t + 1);
-      } catch { /* ignore */ } finally {
+        cueFailRef.current.delete(soundId);
+      } catch {
+        // 일시적인 끊김에 대비해 두 번 더 시도한다. 상태는 큐 목록에 바로 표시된다
+        const n = (cueFailRef.current.get(soundId) || 0) + 1;
+        cueFailRef.current.set(soundId, n);
+        if (n < 3) setTimeout(() => warmRef.current(soundId), 3000 * n);
+      } finally {
         cueWarmRef.current.delete(soundId);
+        setWarmTick(t => t + 1);
       }
     })();
   }, [initAudioContext]);
+  const warmRef = useRef(warmCueBuffer);
+  useEffect(() => { warmRef.current = warmCueBuffer; }, [warmCueBuffer]);
 
   const resolveCueSound = useCallback((item) => {
     if (!item?.soundId) return null;
@@ -673,6 +685,7 @@ const SoundBoard = () => {
     const hydrateFromServer = async () => {
       try {
         const st = await api.getState();
+        revsRef.current = { ...st.revs };
         setLibrary({ categories: st.categories, sounds: st.sounds });
         const ctx = initAudioContext();
         const serverBoard = new Map((st.board?.mappings || []).map(m => [m.code, m]));
@@ -783,6 +796,8 @@ const SoundBoard = () => {
   const savingRef = useRef(false);
   const saveRetryRef = useRef(null);
   const queueSave = useCallback((action, payload) => {
+    if (conflictRef.current) return;
+    const revKey = { saveBoard: 'board', saveCues: 'cues' };
     pendingSavesRef.current[action] = payload;
     const flush = async () => {
       if (savingRef.current) return;
@@ -792,9 +807,19 @@ const SoundBoard = () => {
       for (let key; !failed && (key = Object.keys(pendingSavesRef.current)[0]);) {
         const data = pendingSavesRef.current[key];
         try {
-          await api[key](data);
+          const r = await api[key](data, revsRef.current[revKey[key]]);
+          if (r?.rev) revsRef.current[revKey[key]] = r.rev;
           if (pendingSavesRef.current[key] === data) delete pendingSavesRef.current[key];
-        } catch { failed = true; }
+        } catch (e) {
+          if (e?.status === 409) {
+            conflictRef.current = true;
+            pendingSavesRef.current = {};
+            savingRef.current = false;
+            setSyncState('conflict');
+            return;
+          }
+          failed = true;
+        }
       }
       savingRef.current = false;
       setSyncState(failed ? 'failed' : 'ok');
@@ -810,6 +835,29 @@ const SoundBoard = () => {
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
   }, [syncState]);
+
+  // 이 창으로 돌아왔을 때 다른 기기에서 바뀐 것이 있는지 먼저 확인한다 (편집하기 전에 알리기)
+  useEffect(() => {
+    const check = async () => {
+      const busy = () => savingRef.current || Object.keys(pendingSavesRef.current).length > 0;
+      if (document.hidden || !hydratedRef.current || conflictRef.current || busy()) return;
+      try {
+        const revs = await api.getRevs();
+        const mine = revsRef.current;
+        if (!revs || busy() || conflictRef.current) return;
+        if (revs.board > mine.board || revs.cues > mine.cues) {
+          conflictRef.current = true;
+          setSyncState('conflict');
+        }
+      } catch { /* 연결 문제는 저장할 때 알린다 */ }
+    };
+    window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      window.removeEventListener('focus', check);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, []);
 
   // 서버 동기화: 자판 배치·볼륨 변경을 서버에 저장
   useEffect(() => {
@@ -1112,7 +1160,10 @@ const SoundBoard = () => {
     });
     setCueList(prev => prev.map(c => (c.soundId === soundId ? { ...c, soundId: null } : c)));
     cueBuffersRef.current.delete(soundId);
-  }, [setCueList]);
+    cueFailRef.current.delete(soundId);
+    const goneCodes = cueList.filter(c => c.soundId === soundId && c.source === 'local').map(c => c.code);
+    setLocalBuffers(prev => Object.fromEntries(Object.entries(prev).filter(([code]) => !goneCodes.includes(code))));
+  }, [setCueList, cueList]);
 
   const requestDeleteSound = useCallback((code) => setPendingDeleteCode(code), []);
   const cancelDeleteSound = useCallback(() => setPendingDeleteCode(null), []);
@@ -1375,6 +1426,26 @@ const SoundBoard = () => {
     }
     return getSound(item.code)?.audioBuffer || null;
   };
+  // 큐 준비 상태: 'ready' | 'loading' | 'failed'(불러오기 실패) | 'missing'(연결된 음원 없음)
+  const cueStatusOf = (item) => {
+    if (item?.type !== 'sound' || getCueBuffer(item)) return 'ready';
+    if (!item.soundId) return 'missing';
+    if (cueFailRef.current.has(item.soundId)) return 'failed';
+    return library.sounds.length && !library.sounds.some(s => s.id === item.soundId) ? 'missing' : 'loading';
+  };
+  const playableCues = cueList.filter(c => c.type !== 'divider');
+  const cueReady = {
+    of: cueStatusOf,
+    total: playableCues.length,
+    ready: playableCues.filter(c => cueStatusOf(c) === 'ready').length,
+    failed: playableCues.some(c => cueStatusOf(c) === 'failed'),
+    retry: () => {
+      const ids = [...cueFailRef.current.keys()];
+      cueFailRef.current.clear();
+      ids.forEach(warmCueBuffer);
+      setWarmTick(t => t + 1);
+    },
+  };
   // 콘솔에서 음원의 페이드·게인을 바꾸면 라이브러리와 자판에 함께 반영한다
   const handleSoundPatch = async (soundId, patch) => {
     try {
@@ -1410,7 +1481,12 @@ const SoundBoard = () => {
 
       {syncState !== 'ok' && (
         <div role="alert" className="flex-shrink-0 bg-rose-900 text-rose-50 text-sm font-semibold text-center px-3 py-2">
-          {syncState === 'offline'
+          {syncState === 'conflict' ? (
+            <>
+              ⚠️ 다른 기기나 창에서 자판·큐가 먼저 바뀌었습니다. 덮어쓰지 않도록 이 화면의 변경은 저장하지 않습니다.
+              <button onClick={() => window.location.reload()} className="ml-3 px-3 py-1 rounded bg-rose-50 text-rose-900 font-bold">새로고침</button>
+            </>
+          ) : syncState === 'offline'
             ? '⚠️ 저장된 자판을 불러오지 못했습니다. 지금 바꾸는 내용은 저장되지 않으며, 5초마다 다시 연결합니다.'
             : STORAGE_MODE === 'local'
               ? '⚠️ 브라우저 저장 공간이 부족해 변경 내용을 저장하지 못했습니다. 이 창을 닫지 말고 내보내기로 백업해 주세요. 5초마다 다시 저장합니다.'
@@ -1459,6 +1535,7 @@ const SoundBoard = () => {
             moveCue={moveCue}
             clearCueList={clearCueList}
             locked={showMode}
+            cueReady={cueReady}
             onCloseWindow={closeCuePopupWindow}
           />
         </WindowPortal>
@@ -1571,7 +1648,11 @@ const SoundBoard = () => {
         <ShowClock />
         <div className="sb-tools">
           <button onClick={handleToggleCueMode} aria-pressed={isCueMode} title="큐 편집·모니터용 별도 창">{isCueMode ? '큐 창 닫기' : '큐 창'}</button>
-          <button className="sb-lock" onClick={() => changeUiMode(showMode ? 'edit' : 'show')} aria-pressed={showMode} title="공연 중 실수로 설정이 바뀌지 않게 잠급니다">{showMode ? '공연 모드 잠김' : '공연 모드 잠금'}</button>
+          <button className="sb-lock" onClick={() => {
+            changeUiMode(showMode ? 'edit' : 'show');
+            const notReady = cueReady.total - cueReady.ready;
+            if (!showMode && notReady > 0) showToast(`준비되지 않은 큐가 ${notReady}개 있습니다. 큐 목록을 확인해 주세요`, 'error');
+          }} aria-pressed={showMode} title="공연 중 실수로 설정이 바뀌지 않게 잠급니다">{showMode ? '공연 모드 잠김' : '공연 모드 잠금'}</button>
           {view === 'board' && (
             <div className="relative">
               <button
@@ -1640,7 +1721,7 @@ const SoundBoard = () => {
           <ShowConsole
             cueList={cueList} cueIndex={cueIndex} nextPlayableIndex={nextPlayableIndex}
             getSound={getSound} library={library.sounds} mappings={mappings}
-            getBuffer={getCueBuffer} go={go} fireCue={fireCue} selectNextCue={selectNextCue} resetCue={handleResetCue}
+            getBuffer={getCueBuffer} cueReady={cueReady} go={go} fireCue={fireCue} selectNextCue={selectNextCue} resetCue={handleResetCue}
             showStartedAt={showStartedAt} firedByCode={firedByCode} lastFiredCode={lastFiredCode}
             addCue={handleAddCue} addLibraryCue={addLibraryCue} addFadeCue={addFadeCue} addDivider={addDivider}
             updateCueItem={updateCueItem} removeCue={removeCue} moveCue={moveCue}

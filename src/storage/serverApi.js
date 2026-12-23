@@ -4,13 +4,14 @@ async function req(url, options = {}) {
   if (!res.ok) {
     let msg = `서버 오류 (${res.status})`;
     try { const j = await res.json(); if (j.error) msg = j.error; } catch { /* ignore */ }
-    throw new Error(msg);
+    throw Object.assign(new Error(msg), { status: res.status });
   }
   return res.status === 204 ? null : res.json();
 }
 
 export const api = {
   getState: () => req('/api/state'),
+  getRevs: () => req('/api/revs', { cache: 'no-store' }),
   createCategory: (name) => req('/api/categories', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }),
   }),
@@ -32,11 +33,12 @@ export const api = {
   }),
   deleteSound: (id) => req(`/api/sounds/${id}`, { method: 'DELETE' }),
   analyzeAll: () => req('/api/sounds/analyze-all', { method: 'POST' }),
-  saveBoard: (board) => req('/api/board', {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(board),
+  // baseRev: 이 화면이 불러온 버전. 다른 기기가 먼저 바꿨으면 서버가 409로 거절한다
+  saveBoard: (board, baseRev) => req('/api/board', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...board, baseRev }),
   }),
-  saveCues: (cueList) => req('/api/cues', {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cueList }),
+  saveCues: (cueList, baseRev) => req('/api/cues', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cueList, baseRev }),
   }),
   fetchSoundBlob: async (soundId) => {
     const res = await fetch(`/api/sounds/${soundId}/file`);
